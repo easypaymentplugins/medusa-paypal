@@ -60,7 +60,9 @@ describe("isAllowedEventType", () => {
 
 describe("isRetryableError", () => {
   it("classifies not-found / missing-session errors as non-retryable", () => {
-    expect(isRetryableError(new Error("payment collection not found for cart x"))).toBe(false)
+    expect(
+      isRetryableError(new Error("payment collection not found for cart x"))
+    ).toBe(false)
     expect(isRetryableError(new Error("no paypal session found"))).toBe(false)
     expect(isRetryableError(new Error("session not found"))).toBe(false)
     expect(isRetryableError(new Error("cart not found"))).toBe(false)
@@ -124,7 +126,9 @@ describe("normalizeEventVersion", () => {
   })
 
   it("reads nested resource version fields", () => {
-    expect(normalizeEventVersion({ resource: { resource_version: "3.0" } })).toBe("3.0")
+    expect(
+      normalizeEventVersion({ resource: { resource_version: "3.0" } })
+    ).toBe("3.0")
     expect(normalizeEventVersion({ resource: { version: "4.0" } })).toBe("4.0")
   })
 
@@ -187,7 +191,9 @@ describe("extractIdentifiers", () => {
       {
         id: "REF77",
         custom_id: "cart_ref",
-        supplementary_data: { related_ids: { order_id: "ORDER77", capture_id: "CAP77" } },
+        supplementary_data: {
+          related_ids: { order_id: "ORDER77", capture_id: "CAP77" },
+        },
       },
       "PAYMENT.CAPTURE.REFUNDED"
     )
@@ -202,8 +208,14 @@ describe("extractIdentifiers", () => {
       {
         id: "REF88",
         links: [
-          { rel: "self", href: "https://api.paypal.com/v2/payments/refunds/REF88" },
-          { rel: "up", href: "https://api.paypal.com/v2/payments/captures/CAP88" },
+          {
+            rel: "self",
+            href: "https://api.paypal.com/v2/payments/refunds/REF88",
+          },
+          {
+            rel: "up",
+            href: "https://api.paypal.com/v2/payments/captures/CAP88",
+          },
         ],
       },
       "PAYMENT.CAPTURE.REVERSED"
@@ -225,7 +237,12 @@ describe("extractCaptureIdFromLinks", () => {
   it("extracts the capture id from an up link", () => {
     expect(
       extractCaptureIdFromLinks({
-        links: [{ rel: "up", href: "https://api.paypal.com/v2/payments/captures/2GG-123" }],
+        links: [
+          {
+            rel: "up",
+            href: "https://api.paypal.com/v2/payments/captures/2GG-123",
+          },
+        ],
       })
     ).toBe("2GG-123")
   })

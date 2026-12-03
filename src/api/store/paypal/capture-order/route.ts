@@ -5,7 +5,8 @@ import { randomUUID } from "crypto"
 import type PayPalModuleService from "../../../../modules/paypal/service"
 import { getPayPalApiBase } from "../../../../modules/paypal/utils/paypal-auth"
 import { PAYPAL_PARTNER_ATTRIBUTION_ID as BN_CODE } from "../../../../modules/paypal/utils/partner"
-import { paypalFetch } from "../../../../modules/paypal/utils/paypal-fetch"
+import { paypalFetchWithRetry } from "../../../../modules/paypal/utils/paypal-fetch"
+import { extractPayPalDecline } from "../../../../modules/paypal/utils/decline-codes"
 import { extractCaptureStatus } from "../../../../modules/paypal/payment-provider/status-utils"
 import {
   findPayPalSessionForCart,
@@ -13,6 +14,7 @@ import {
   updatePayPalSessionData,
 } from "../../../../modules/paypal/utils/payment-session"
 
+/** Shape of a PayPal order id — rejects anything that is not one before it hits the API. */
 const PAYPAL_ORDER_ID_RE = /^[A-Z0-9]{10,25}$/
 
 type Body = {
@@ -20,7 +22,11 @@ type Body = {
   order_id: string
 }
 
-function resolveIdempotencyKey(req: MedusaRequest, suffix: string, fallback: string) {
+function resolveIdempotencyKey(
+  req: MedusaRequest,
+  suffix: string,
+  fallback: string
+) {
   const header =
     req.headers["idempotency-key"] ||
     req.headers["Idempotency-Key"] ||
@@ -49,11 +55,15 @@ async function attachPayPalCaptureToSession(
 ): Promise<boolean> {
   const session = await findPayPalSessionForCart(cartId, scope)
   if (!session) {
-    console.warn("[PayPal] attachPayPalCaptureToSession: no session found for cart", cartId)
+    console.warn(
+      "[PayPal] attachPayPalCaptureToSession: no session found for cart",
+      cartId
+    )
     return true
   }
 
-  const captureId = capture?.purchase_units?.[0]?.payments?.captures?.[0]?.id || capture?.id
+  const captureId =
+    capture?.purchase_units?.[0]?.payments?.captures?.[0]?.id || capture?.id
 
   try {
     await updatePayPalSessionData(
@@ -78,6 +88,7 @@ async function attachPayPalCaptureToSession(
   }
 }
 
+/** Authorize-intent counterpart of `attachPayPalCaptureToSession`; same contract. */
 async function attachPayPalAuthorizationToSession(
   cartId: string,
   orderId: string,
@@ -86,11 +97,15 @@ async function attachPayPalAuthorizationToSession(
 ): Promise<boolean> {
   const session = await findPayPalSessionForCart(cartId, scope)
   if (!session) {
-    console.warn("[PayPal] attachPayPalAuthorizationToSession: no session found for cart", cartId)
+    console.warn(
+      "[PayPal] attachPayPalAuthorizationToSession: no session found for cart",
+      cartId
+    )
     return true
   }
 
-  const authorizationId = authorization?.purchase_units?.[0]?.payments?.authorizations?.[0]?.id
+  const authorizationId =
+    authorization?.purchase_units?.[0]?.payments?.authorizations?.[0]?.id
 
   try {
     await updatePayPalSessionData(
@@ -171,6 +186,14 @@ async function getExistingCompletedCapture(
   }
 }
 
+/**
+ * POST /store/paypal/capture-order — capture (or, for authorize-intent
+ * merchants, authorize) the PayPal order the buyer just approved.
+ *
+ * Fail-closed: the supplied `order_id` must equal the id create-order stored
+ * on this cart's session, and only a COMPLETED capture is reported as success.
+ * Responds `{ capture }` or `{ authorization }` with the raw PayPal resource.
+ */
 export async function POST(req: MedusaRequest, res: MedusaResponse) {
   const paypal = req.scope.resolve<PayPalModuleService>("paypal_onboarding")
   const logger = req.scope.resolve<Logger>(ContainerRegistrationKeys.LOGGER)
@@ -184,7 +207,9 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
     const orderId = body.order_id
 
     if (!cartId || !orderId) {
-      return res.status(400).json({ message: "cart_id and order_id are required" })
+      return res
+        .status(400)
+        .json({ message: "cart_id and order_id are required" })
     }
 
     if (typeof cartId !== "string" || !cartId.startsWith("cart_")) {
@@ -203,7 +228,8 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
     const sessionOrderId = getStoredPayPalOrderId(session?.session_data)
     if (!session || !sessionOrderId) {
       return res.status(409).json({
-        message: "No PayPal order is associated with this cart's payment session",
+        message:
+          "No PayPal order is associated with this cart's payment session",
       })
     }
     if (sessionOrderId !== orderId) {
@@ -219,7 +245,7 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
     const accessToken = await paypal.getAppAccessToken()
 
     const fetchLiveOrder = async () => {
-      const resp = await paypalFetch(
+      const resp = await paypalFetchWithRetry(
         `${base}/v2/checkout/orders/${encodeURIComponent(orderId)}`,
         {
           method: "GET",
@@ -250,7 +276,10 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
       settings && typeof settings === "object" && "data" in settings
         ? ((settings as { data?: Record<string, any> }).data ?? {})
         : {}
-    const additionalSettings = (data.additional_settings || {}) as Record<string, any>
+    const additionalSettings = (data.additional_settings || {}) as Record<
+      string,
+      any
+    >
     const paymentAction =
       typeof additionalSettings.paymentAction === "string"
         ? additionalSettings.paymentAction
@@ -272,7 +301,9 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
         ? `${base}/v2/checkout/orders/${safeOrderId}/authorize`
         : `${base}/v2/checkout/orders/${safeOrderId}/capture`
 
-    const ppResp = await paypalFetch(endpoint, {
+    // Retry transient 5xx/429/timeout/network errors: the PayPal-Request-Id
+    // makes the capture idempotent, so a retry replays the same capture.
+    const ppResp = await paypalFetchWithRetry(endpoint, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -285,6 +316,27 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
     const ppText = await ppResp.text()
     debugId = ppResp.headers.get("paypal-debug-id")
     if (!ppResp.ok) {
+      // A 4xx decline (INSTRUMENT_DECLINED & co.) is the buyer's problem to
+      // fix, not a server failure: surface a structured, buyer-readable
+      // decline instead of a generic 500.
+      let errBody: unknown = null
+      try {
+        errBody = JSON.parse(ppText)
+      } catch {
+        // non-JSON error body — fall through to the generic error
+      }
+      const decline = extractPayPalDecline(errBody)
+      if (decline && ppResp.status < 500) {
+        logger.warn(
+          `[paypal] capture declined (request_id=${requestId}, order_id=${orderId}, code=${decline.code}${debugId ? `, debug_id=${debugId}` : ""})`
+        )
+        await paypal.recordMetric("capture_order_declined").catch(() => {})
+        return res.status(402).json({
+          message: decline.message,
+          decline,
+          request_id: requestId,
+        })
+      }
       throw new Error(
         `PayPal capture error (${ppResp.status}): ${ppText}${debugId ? ` debug_id=${debugId}` : ""}`
       )
@@ -293,7 +345,12 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
     const payload = JSON.parse(ppText)
     let persisted = true
     if (paymentAction === "authorize") {
-      persisted = await attachPayPalAuthorizationToSession(cartId, orderId, payload, req.scope)
+      persisted = await attachPayPalAuthorizationToSession(
+        cartId,
+        orderId,
+        payload,
+        req.scope
+      )
     } else {
       // A 2xx capture response does NOT guarantee the funds settled: PayPal
       // returns 201 for PENDING (pending review / eCheck), DECLINED and FAILED
@@ -302,6 +359,23 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
       // only a COMPLETED capture is reported as success — the webhook will
       // reconcile a later PENDING→COMPLETED transition.
       const captureStatus = extractCaptureStatus(payload)
+      if (captureStatus === "DECLINED" || captureStatus === "FAILED") {
+        const decline = extractPayPalDecline(payload) ?? {
+          code: captureStatus,
+          message:
+            "The payment was declined. Please try again or use a different payment method.",
+          retryable: true,
+        }
+        logger.warn(
+          `[paypal] capture declined (request_id=${requestId}, order_id=${orderId}, code=${decline.code}${debugId ? `, debug_id=${debugId}` : ""})`
+        )
+        await paypal.recordMetric("capture_order_declined").catch(() => {})
+        return res.status(402).json({
+          message: decline.message,
+          decline,
+          request_id: requestId,
+        })
+      }
       if (captureStatus !== "COMPLETED") {
         throw new Error(
           `PayPal capture did not complete (status=${captureStatus || "UNKNOWN"})${
@@ -309,7 +383,12 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
           }`
         )
       }
-      persisted = await attachPayPalCaptureToSession(cartId, orderId, payload, req.scope)
+      persisted = await attachPayPalCaptureToSession(
+        cartId,
+        orderId,
+        payload,
+        req.scope
+      )
     }
 
     // The PayPal operation itself succeeded. If we could not persist it onto the
@@ -331,14 +410,18 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
             : "capture_order_persist_failed"
         )
       } catch {
+        // Metrics are best-effort.
       }
     }
 
     try {
       await paypal.recordMetric(
-        paymentAction === "authorize" ? "authorize_order_success" : "capture_order_success"
+        paymentAction === "authorize"
+          ? "authorize_order_success"
+          : "capture_order_success"
       )
     } catch {
+      // Metrics are best-effort; the capture already succeeded.
     }
 
     return paymentAction === "authorize"
@@ -364,7 +447,11 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
       })
       await paypal.recordMetric("capture_order_failed")
     } catch {
+      // Audit/metric writes are best-effort.
     }
-    return res.status(500).json({ message: "Failed to capture PayPal order", request_id: requestId })
+    return res.status(500).json({
+      message: "Failed to capture PayPal order",
+      request_id: requestId,
+    })
   }
 }

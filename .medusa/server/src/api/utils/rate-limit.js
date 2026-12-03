@@ -48,13 +48,18 @@ function clientKey(req) {
     const fwd = req.headers["x-forwarded-for"];
     const fwdRaw = Array.isArray(fwd) ? fwd[fwd.length - 1] : fwd;
     const parts = fwdRaw
-        ? fwdRaw.split(",").map((s) => s.trim()).filter(Boolean)
+        ? fwdRaw
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
         : [];
-    const ip = parts[parts.length - 1] ||
-        req.socket?.remoteAddress ||
-        "unknown";
+    const ip = parts[parts.length - 1] || req.socket?.remoteAddress || "unknown";
     return ip;
 }
+/**
+ * Build a fixed-window rate-limit middleware with its own bucket map. `scope`
+ * namespaces the buckets so limiters on different routes never share counts.
+ */
 function createRateLimiter(scope, options = {}) {
     const buckets = new Map();
     const maxEnvVar = options.maxEnvVar || "PAYPAL_RATE_LIMIT_MAX";

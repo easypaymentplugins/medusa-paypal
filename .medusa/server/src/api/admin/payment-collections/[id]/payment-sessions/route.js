@@ -2,15 +2,17 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.POST = POST;
 const core_workflow_1 = require("../../../../../modules/paypal/utils/core-workflow");
-const ALLOWED_PROVIDERS = new Set([
-    "pp_paypal_paypal",
-    "pp_paypal_card_paypal_card",
-]);
+const provider_ids_1 = require("../../../../../modules/paypal/utils/provider-ids");
+/** Only PayPal sessions may be created through this admin-side route. */
+const ALLOWED_PROVIDERS = new Set(provider_ids_1.PAYPAL_PROVIDER_IDS);
+/** POST /admin/payment-collections/:id/payment-sessions — create a PayPal session. */
 async function POST(req, res) {
     const collectionId = req.params.id;
     const { provider_id, data, customer_id } = req.body;
     if (!provider_id || !ALLOWED_PROVIDERS.has(provider_id)) {
-        return res.status(400).json({ message: "Invalid or unsupported provider_id" });
+        return res
+            .status(400)
+            .json({ message: "Invalid or unsupported provider_id" });
     }
     if (!collectionId || typeof collectionId !== "string") {
         return res.status(400).json({ message: "Invalid collection id" });

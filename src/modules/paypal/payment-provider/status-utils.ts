@@ -57,3 +57,60 @@ export function isRefundFailureStatus(status?: string): boolean {
     String(status || "").toUpperCase()
   )
 }
+
+/**
+ * Capture statuses that count toward the funds PayPal has already taken (or
+ * reserved) for an order. PENDING is included: a pending capture still holds
+ * the amount against the authorization, so a further capture must not exceed
+ * what is left. Refunded captures still count — a refund returns money to the
+ * buyer, it does not free the authorization for re-capture. DECLINED / FAILED
+ * captures took nothing.
+ */
+export const HELD_CAPTURE_STATUSES = [
+  "COMPLETED",
+  "PENDING",
+  "PARTIALLY_REFUNDED",
+  "REFUNDED",
+] as const
+
+/** Capture statuses whose funds actually settled (PENDING excluded). */
+export const SETTLED_CAPTURE_STATUSES = [
+  "COMPLETED",
+  "PARTIALLY_REFUNDED",
+  "REFUNDED",
+] as const
+
+export function isCountedCaptureStatus(status?: string): boolean {
+  return (HELD_CAPTURE_STATUSES as readonly string[]).includes(
+    String(status || "").toUpperCase()
+  )
+}
+
+/**
+ * Sum of `amount.value` over the captures whose status is in `statuses`.
+ * Captures without a readable amount are ignored.
+ */
+export function sumCaptureAmounts(
+  captures: unknown,
+  statuses: readonly string[]
+): number {
+  if (!Array.isArray(captures)) return 0
+  let total = 0
+  for (const capture of captures) {
+    const c = capture as { status?: string; amount?: { value?: unknown } }
+    if (!statuses.includes(String(c?.status || "").toUpperCase())) continue
+    const value = Number(c?.amount?.value)
+    if (Number.isFinite(value) && value > 0) total += value
+  }
+  return total
+}
+
+/** Funds PayPal holds for the order — settled plus still-pending captures. */
+export function sumCountedCaptureAmounts(captures: unknown): number {
+  return sumCaptureAmounts(captures, HELD_CAPTURE_STATUSES)
+}
+
+/** Funds that demonstrably settled (COMPLETED, possibly refunded since). */
+export function sumSettledCaptureAmounts(captures: unknown): number {
+  return sumCaptureAmounts(captures, SETTLED_CAPTURE_STATUSES)
+}

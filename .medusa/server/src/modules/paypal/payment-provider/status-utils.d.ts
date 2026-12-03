@@ -29,4 +29,25 @@ export declare function isCaptureCompleted(resource: any): boolean;
  * processes refunds asynchronously and a pending refund settles later.
  */
 export declare function isRefundFailureStatus(status?: string): boolean;
+/**
+ * Capture statuses that count toward the funds PayPal has already taken (or
+ * reserved) for an order. PENDING is included: a pending capture still holds
+ * the amount against the authorization, so a further capture must not exceed
+ * what is left. Refunded captures still count — a refund returns money to the
+ * buyer, it does not free the authorization for re-capture. DECLINED / FAILED
+ * captures took nothing.
+ */
+export declare const HELD_CAPTURE_STATUSES: readonly ["COMPLETED", "PENDING", "PARTIALLY_REFUNDED", "REFUNDED"];
+/** Capture statuses whose funds actually settled (PENDING excluded). */
+export declare const SETTLED_CAPTURE_STATUSES: readonly ["COMPLETED", "PARTIALLY_REFUNDED", "REFUNDED"];
+export declare function isCountedCaptureStatus(status?: string): boolean;
+/**
+ * Sum of `amount.value` over the captures whose status is in `statuses`.
+ * Captures without a readable amount are ignored.
+ */
+export declare function sumCaptureAmounts(captures: unknown, statuses: readonly string[]): number;
+/** Funds PayPal holds for the order — settled plus still-pending captures. */
+export declare function sumCountedCaptureAmounts(captures: unknown): number;
+/** Funds that demonstrably settled (COMPLETED, possibly refunded since). */
+export declare function sumSettledCaptureAmounts(captures: unknown): number;
 //# sourceMappingURL=status-utils.d.ts.map

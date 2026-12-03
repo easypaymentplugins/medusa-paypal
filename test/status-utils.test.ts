@@ -4,6 +4,8 @@ import {
   extractCaptureStatus,
   isCaptureCompleted,
   isRefundFailureStatus,
+  sumCountedCaptureAmounts,
+  sumSettledCaptureAmounts,
 } from "../src/modules/paypal/payment-provider/status-utils"
 
 describe("mapPayPalCaptureStatus", () => {
@@ -43,9 +45,7 @@ describe("extractCaptureStatus", () => {
   it("prefers the nested purchase_units capture status", () => {
     const resource = {
       status: "COMPLETED",
-      purchase_units: [
-        { payments: { captures: [{ status: "PENDING" }] } },
-      ],
+      purchase_units: [{ payments: { captures: [{ status: "PENDING" }] } }],
     }
     // Order status can read COMPLETED while the capture is still PENDING.
     expect(extractCaptureStatus(resource)).toBe("PENDING")
@@ -92,5 +92,28 @@ describe("isRefundFailureStatus", () => {
     expect(isRefundFailureStatus("PENDING")).toBe(false)
     expect(isRefundFailureStatus("COMPLETED")).toBe(false)
     expect(isRefundFailureStatus(undefined)).toBe(false)
+  })
+})
+
+describe("capture accounting", () => {
+  const captures = [
+    { id: "a", status: "COMPLETED", amount: { value: "20.00" } },
+    { id: "b", status: "PENDING", amount: { value: "10.00" } },
+    { id: "c", status: "DECLINED", amount: { value: "99.00" } },
+    { id: "d", status: "PARTIALLY_REFUNDED", amount: { value: "5.50" } },
+    { id: "e", status: "COMPLETED" }, // no readable amount
+  ]
+
+  it("sumCountedCaptureAmounts includes pending and refunded captures, not declined ones", () => {
+    expect(sumCountedCaptureAmounts(captures)).toBeCloseTo(35.5, 6)
+  })
+
+  it("sumSettledCaptureAmounts excludes pending captures", () => {
+    expect(sumSettledCaptureAmounts(captures)).toBeCloseTo(25.5, 6)
+  })
+
+  it("tolerates non-array input", () => {
+    expect(sumCountedCaptureAmounts(undefined)).toBe(0)
+    expect(sumSettledCaptureAmounts(null)).toBe(0)
   })
 })

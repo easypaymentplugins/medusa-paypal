@@ -3,6 +3,12 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.POST = POST;
 exports.GET = GET;
 const utils_1 = require("@medusajs/framework/utils");
+/**
+ * POST /admin/paypal/onboarding-link — mint a partner onboarding URL.
+ *
+ * The seller email is taken from the authenticated admin user when possible so
+ * PayPal pre-fills it; `body.email` is only a fallback.
+ */
 async function POST(req, res) {
     try {
         const paypal = req.scope.resolve("paypal_onboarding");
@@ -24,7 +30,8 @@ async function POST(req, res) {
         else {
             console.warn("[paypal_onboarding] No actor_id in auth_context");
         }
-        const email = authEmail || (body.email && body.email.includes("@") ? body.email : undefined);
+        const email = authEmail ||
+            (body.email && body.email.includes("@") ? body.email : undefined);
         if (!email) {
             return res.status(400).json({
                 message: "Could not determine seller email. Please provide an email in the request body.",
@@ -51,7 +58,7 @@ async function POST(req, res) {
         });
     }
 }
-async function GET(req, res) {
+async function GET(_req, res) {
     return res.status(405).json({
         message: "Use POST /admin/paypal/onboarding-link",
     });

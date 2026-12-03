@@ -1,5 +1,6 @@
 import React from "react"
 
+/** Bordered card with a titled header; `right` renders header actions (e.g. Save). */
 export default function SectionCard({
   title,
   description,
@@ -16,7 +17,9 @@ export default function SectionCard({
       <div className="flex items-start justify-between gap-4 border-b border-ui-border-base p-4">
         <div>
           <div className="text-base font-semibold text-ui-fg-base">{title}</div>
-          {description ? <div className="mt-1 text-sm text-ui-fg-subtle">{description}</div> : null}
+          {description ? (
+            <div className="mt-1 text-sm text-ui-fg-subtle">{description}</div>
+          ) : null}
         </div>
         {right}
       </div>

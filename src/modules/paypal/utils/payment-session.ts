@@ -49,7 +49,8 @@ export async function findPayPalSessionForCart(
       .filter((s: any) => isPayPalProviderId(s.provider_id))
       .sort(
         (a: any, b: any) =>
-          new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+          new Date(b.created_at || 0).getTime() -
+          new Date(a.created_at || 0).getTime()
       )[0]
 
     if (!session) return null
@@ -78,6 +79,9 @@ export function getStoredPayPalOrderId(
   return id || null
 }
 
+const SESSION_UPDATE_MAX_ATTEMPTS = 3
+const SESSION_UPDATE_BASE_DELAY_MS = 200
+
 /**
  * Shallow-merge `extraData` into a payment session's `data`, preserving the
  * session's amount/currency. Callers that update the nested `paypal` object are
@@ -90,9 +94,6 @@ export function getStoredPayPalOrderId(
  * re-thrown (with a CRITICAL log for capture/order data) so the caller can react
  * — the webhook and paypal-complete's live re-derivation remain the backstop.
  */
-const SESSION_UPDATE_MAX_ATTEMPTS = 3
-const SESSION_UPDATE_BASE_DELAY_MS = 200
-
 export async function updatePayPalSessionData(
   sessionId: string,
   extraData: Record<string, any>,
@@ -103,7 +104,10 @@ export async function updatePayPalSessionData(
 
   for (let attempt = 1; attempt <= SESSION_UPDATE_MAX_ATTEMPTS; attempt++) {
     try {
-      const [existing] = await paymentModule.listPaymentSessions({ id: [sessionId] }, { take: 1 })
+      const [existing] = await paymentModule.listPaymentSessions(
+        { id: [sessionId] },
+        { take: 1 }
+      )
       const mergedData = { ...(existing?.data || {}), ...extraData }
       await (paymentModule as any).updatePaymentSession({
         id: sessionId,
@@ -120,14 +124,24 @@ export async function updatePayPalSessionData(
         msg
       )
       if (attempt < SESSION_UPDATE_MAX_ATTEMPTS) {
-        await new Promise((r) => setTimeout(r, SESSION_UPDATE_BASE_DELAY_MS * attempt))
+        await new Promise((r) =>
+          setTimeout(r, SESSION_UPDATE_BASE_DELAY_MS * attempt)
+        )
       }
     }
   }
 
   const msg = lastError instanceof Error ? lastError.message : String(lastError)
   console.error("[PayPal] updatePayPalSessionData failed after retries:", msg)
-  const hasCaptureData = "capture_id" in extraData || "order_id" in extraData
+  // Callers nest the payment data under `paypal` ({ paypal: { capture_id } }),
+  // so the money-relevance check must look inside that envelope too — a
+  // top-level-only check never fired for real capture persist failures.
+  const paypalData = (extraData.paypal || {}) as Record<string, unknown>
+  const hasCaptureData =
+    "capture_id" in extraData ||
+    "order_id" in extraData ||
+    "capture_id" in paypalData ||
+    "order_id" in paypalData
   if (hasCaptureData) {
     console.error(
       "[PayPal] CRITICAL: Payment data (capture/order) was NOT persisted to session.",

@@ -25,4 +25,22 @@ export declare function composeVerifyRequestBody(fields: Record<string, string |
  * non-blank, otherwise a JSON serialization of the parsed body.
  */
 export declare function resolveWebhookEventJson(rawBody: string | null | undefined, parsedBody: unknown): string;
+/**
+ * The registered webhook id for an environment. `settings` is the stored
+ * settings `data`: the id registered by `ensureWebhookRegistration()` lives in
+ * `api_details.webhook_ids[env]`. A top-level `webhook_ids` / `webhook_id_*`
+ * is still honored, then the `PAYPAL_WEBHOOK_ID_*` env override.
+ */
+export declare function resolveWebhookId(environment: string, settings: Record<string, any> | null | undefined): string | undefined;
+/**
+ * Whether a `paypal-cert-url` header points at PayPal: an https URL whose
+ * host is `paypal.com` or a subdomain of it. PayPal serves certificates from
+ * several hosts (`api.paypal.com`, `api.sandbox.paypal.com`, `api-m.*`), so a
+ * fixed prefix list rejects genuine deliveries.
+ */
+export declare function isTrustedPayPalCertUrl(certUrl: string): boolean;
+/**
+ * PayPal's verify-webhook-signature API answers `SUCCESS` or `FAILURE`.
+ */
+export declare function isWebhookVerificationSuccess(status: unknown): boolean;
 //# sourceMappingURL=webhook-verify.d.ts.map

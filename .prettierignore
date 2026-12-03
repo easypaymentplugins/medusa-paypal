@@ -1,0 +1,13 @@
+# Build output
+.medusa/
+dist/
+
+# Dependencies
+node_modules/
+
+# Lockfiles
+package-lock.json
+
+# Documentation is hand-formatted (Prettier pads Markdown tables, which
+# mis-aligns emoji cells and bloats diffs)
+*.md

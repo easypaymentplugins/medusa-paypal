@@ -2,6 +2,11 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.GET = GET;
 const currencies_1 = require("../../../../modules/paypal/utils/currencies");
+/**
+ * GET /store/paypal/config[?cart_id=…] — everything the storefront needs to
+ * render PayPal: client id, environment, currency compatibility, button
+ * styling, and (when card payments are enabled) a browser `client_token`.
+ */
 async function GET(req, res) {
     const paypal = req.scope.resolve("paypal_onboarding");
     try {
@@ -9,7 +14,8 @@ async function GET(req, res) {
         const apiDetails = await paypal.getApiDetails().catch(() => null);
         const cartId = req.query?.cart_id || "";
         const query = req.scope.resolve("query");
-        let currency = (0, currencies_1.normalizeCurrencyCode)(apiDetails?.apiDetails?.currency_code || process.env.PAYPAL_CURRENCY || "EUR");
+        const currencyConfig = (0, currencies_1.resolvePayPalCurrencyConfig)(apiDetails?.apiDetails);
+        let currency = currencyConfig.fallback;
         if (cartId) {
             const { data: carts } = await query.graph({
                 entity: "cart",
@@ -23,17 +29,17 @@ async function GET(req, res) {
         }
         const compatibility = (0, currencies_1.getPayPalCurrencyCompatibility)({
             currencyCode: currency,
-            paypalCurrencyOverride: apiDetails?.apiDetails?.currency_code || process.env.PAYPAL_CURRENCY,
+            paypalCurrencyOverride: currencyConfig.override,
         });
         const settings = await paypal.getSettings().catch(() => ({}));
         const data = settings && typeof settings === "object" && "data" in settings
-            ? (settings.data || {})
+            ? settings.data || {}
             : {};
         const additionalSettings = data && typeof data === "object"
-            ? (data.additional_settings || {})
+            ? data.additional_settings || {}
             : {};
         const paypalSettings = data && typeof data === "object"
-            ? (data.paypal_settings || {})
+            ? data.paypal_settings || {}
             : {};
         const paymentAction = typeof additionalSettings.paymentAction === "string"
             ? additionalSettings.paymentAction
@@ -42,7 +48,7 @@ async function GET(req, res) {
             return res.status(403).json({ message: "PayPal is currently disabled." });
         }
         const advancedCardSettings = data && typeof data === "object"
-            ? (data.advanced_card_payments || {})
+            ? data.advanced_card_payments || {}
             : {};
         const cardEnabled = advancedCardSettings.enabled !== false;
         const cardThreeDS = typeof advancedCardSettings.threeDS === "string"

@@ -71,7 +71,8 @@ describe("secret-crypto (encryption enabled)", () => {
     // Flip the last base64 char of the ciphertext segment.
     const parts = enc.split(":")
     const last = parts[parts.length - 1]
-    parts[parts.length - 1] = last[0] === "A" ? "B" + last.slice(1) : "A" + last.slice(1)
+    parts[parts.length - 1] =
+      last[0] === "A" ? "B" + last.slice(1) : "A" + last.slice(1)
     const tampered = parts.join(":")
     expect(() => decryptSecret(tampered)).toThrow()
   })

@@ -19,6 +19,7 @@ function isActive(pathname: string, to: string) {
   return pathname === to || pathname.startsWith(to + "/")
 }
 
+/** Tab bar shared by every Settings → PayPal page. */
 export default function PayPalTabs() {
   const { pathname } = useLocation()
 

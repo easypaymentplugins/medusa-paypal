@@ -1,6 +1,11 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 const utils_1 = require("@medusajs/framework/utils");
+/**
+ * The merchant's PayPal connection. A single row is used; per-environment
+ * (sandbox/live) credentials live under `metadata.credentials.<env>` while the
+ * `seller_*` columns mirror the currently active environment for querying.
+ */
 const PayPalConnection = utils_1.model.define("paypal_connection", {
     id: utils_1.model.id().primaryKey(),
     environment: utils_1.model.text().default("live"),

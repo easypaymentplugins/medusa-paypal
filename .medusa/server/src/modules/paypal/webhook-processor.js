@@ -16,6 +16,17 @@ exports.processPayPalWebhookEvent = processPayPalWebhookEvent;
 const utils_1 = require("@medusajs/framework/utils");
 const core_workflow_1 = require("./utils/core-workflow");
 const provider_ids_1 = require("./utils/provider-ids");
+/**
+ * Core webhook processing shared by the async subscriber and the retry cron.
+ *
+ * Given a verified, persisted PayPal event, this resolves the cart's PayPal
+ * payment session, applies the event's status transition (guarded by
+ * `ALLOWED_TRANSITIONS`), merges capture/refund identifiers onto the session,
+ * and — for settled captures — completes a cart the buyer's browser never
+ * finalized. Everything here is pure or container-driven so it can be
+ * unit-tested without an HTTP layer.
+ */
+/** PayPal event type → Medusa payment-session status it should produce. */
 exports.EVENT_STATUS_MAP = {
     "CHECKOUT.ORDER.APPROVED": "authorized",
     "CHECKOUT.ORDER.CANCELLED": "canceled",
@@ -38,15 +49,21 @@ const ALLOWED_TRANSITIONS = {
     canceled: new Set([]),
     error: new Set(["authorized", "captured", "canceled"]),
 };
+/**
+ * Whether a session may move from `from` to `to`. Out-of-order or replayed
+ * webhooks must never regress a session (e.g. captured → authorized).
+ */
 function isTransitionAllowed(from, to) {
     return ALLOWED_TRANSITIONS[from]?.has(to) ?? false;
 }
+/** Event families this plugin handles; anything else is recorded as ignored. */
 exports.SUPPORTED_EVENT_PREFIXES = [
     "PAYMENT.CAPTURE.",
     "CHECKOUT.ORDER.",
     "PAYMENT.AUTHORIZATION.",
     "PAYMENT.REFUND.",
 ];
+/** True for event types under one of `SUPPORTED_EVENT_PREFIXES`. */
 function isAllowedEventType(eventType) {
     return exports.SUPPORTED_EVENT_PREFIXES.some((prefix) => eventType.startsWith(prefix));
 }
@@ -57,12 +74,20 @@ const NON_RETRYABLE_PATTERNS = [
     "cart not found",
     "no payment collection",
 ];
+/**
+ * Whether a processing failure is worth retrying. Missing carts/sessions are
+ * permanent and go straight to the dead-letter queue; everything else (DB or
+ * PayPal hiccups) is scheduled for retry.
+ */
 function isRetryableError(error) {
-    const message = String(error instanceof Error ? error.message : error ?? "").toLowerCase();
+    const message = String(error instanceof Error ? error.message : (error ?? "")).toLowerCase();
     return !NON_RETRYABLE_PATTERNS.some((p) => message.includes(p));
 }
+/** Backoff (in minutes) applied after the 1st, 2nd, … failed attempt. */
 const RETRY_SCHEDULE_MINUTES = [2, 10, 30, 60, 120];
+/** Initial attempt plus one retry per entry in the schedule. */
 exports.MAX_WEBHOOK_ATTEMPTS = RETRY_SCHEDULE_MINUTES.length + 1;
+/** When to retry after `attemptCount` failures, or null once exhausted. */
 function computeNextRetryAt(attemptCount) {
     const idx = attemptCount - 1;
     const delayMinutes = RETRY_SCHEDULE_MINUTES[idx];
@@ -70,6 +95,10 @@ function computeNextRetryAt(attemptCount) {
         return null;
     return new Date(Date.now() + delayMinutes * 60 * 1000);
 }
+/**
+ * The event's `resource` object. PayPal occasionally delivers it as a JSON
+ * string; anything unparseable yields `{}` so downstream lookups stay safe.
+ */
 function normalizeResource(payload) {
     const resource = payload?.resource;
     if (!resource)
@@ -84,6 +113,7 @@ function normalizeResource(payload) {
     }
     return resource;
 }
+/** Event/resource version with any leading "v" stripped, or null. */
 function normalizeEventVersion(payload) {
     const raw = payload?.event_version ??
         payload?.resource_version ??
@@ -105,6 +135,11 @@ function extractCaptureIdFromLinks(resource) {
     }
     return null;
 }
+/**
+ * Pull order / capture / refund ids and the cart id (`custom_id`) out of a
+ * webhook resource. The shape differs per event family, and some
+ * PAYMENT.CAPTURE.* events actually carry a refund resource — see inline.
+ */
 function extractIdentifiers(resource, eventType) {
     const related = resource?.supplementary_data?.related_ids || {};
     const isOrder = eventType.startsWith("CHECKOUT.ORDER.");
@@ -163,7 +198,7 @@ async function findPayPalSession(container, cartId) {
         collections = await paymentModule.listPaymentCollections({ cart_id: [cartId] }, { take: 1 });
     }
     catch (e) {
-        throw new Error(`payment collection not found for cart ${cartId}: ${e?.message}`);
+        throw new Error(`payment collection not found for cart ${cartId}: ${e?.message}`, { cause: e });
     }
     const collection = collections?.[0];
     if (!collection?.id) {
@@ -276,7 +311,9 @@ function isPartialRefund(resource, sessionData) {
  * outcome); set PAYPAL_WEBHOOK_COMPLETE_CART=false to disable.
  */
 function isWebhookCartCompletionEnabled(envValue = process.env.PAYPAL_WEBHOOK_COMPLETE_CART) {
-    const v = String(envValue ?? "").trim().toLowerCase();
+    const v = String(envValue ?? "")
+        .trim()
+        .toLowerCase();
     return !(v === "false" || v === "0" || v === "off" || v === "no");
 }
 /** Events that prove settled funds and may therefore complete the cart. */
@@ -308,19 +345,32 @@ async function completeCartIfPending(container, cartId, eventType) {
     }
     catch (e) {
         const recheck = await query
-            .graph({ entity: "cart", fields: ["id", "completed_at"], filters: { id: cartId } })
+            .graph({
+            entity: "cart",
+            fields: ["id", "completed_at"],
+            filters: { id: cartId },
+        })
             .catch(() => ({ data: [] }));
         if (recheck?.data?.[0]?.completed_at) {
             // The storefront (or a concurrent webhook) won the race — that's success.
             return false;
         }
         const msg = e instanceof Error ? e.message : String(e);
-        throw new Error(`webhook cart completion failed for ${cartId}: ${msg}`);
+        throw new Error(`webhook cart completion failed for ${cartId}: ${msg}`, {
+            cause: e,
+        });
     }
 }
+/**
+ * Apply one verified PayPal webhook event to the matching payment session.
+ *
+ * Throws on failures the caller should retry (see `isRetryableError`);
+ * returns normally — with `sessionUpdated: false` — for events that carry no
+ * status mapping or whose cart cannot be resolved.
+ */
 async function processPayPalWebhookEvent(container, input) {
     const resource = normalizeResource(input.payload);
-    const { orderId, captureId, refundId, cartId: rawCartId } = extractIdentifiers(resource, input.eventType);
+    const { orderId, captureId, refundId, cartId: rawCartId, } = extractIdentifiers(resource, input.eventType);
     const refundReason = String(resource?.note_to_payer || resource?.reason || resource?.seller_note || "").trim() || undefined;
     const refundReasonCode = String(resource?.reason_code || resource?.reasonCode || "").trim() ||
         undefined;
@@ -344,7 +394,11 @@ async function processPayPalWebhookEvent(container, input) {
             let matchedSession = null;
             let totalScanned = 0;
             for (let page = 0; page < MAX_PAGES && !matchedSession; page++) {
-                const sessions = await paymentModule.listPaymentSessions({ provider_id: [...provider_ids_1.PAYPAL_PROVIDER_IDS] }, { take: PAGE_SIZE, skip: page * PAGE_SIZE, order: { created_at: "DESC" } });
+                const sessions = await paymentModule.listPaymentSessions({ provider_id: [...provider_ids_1.PAYPAL_PROVIDER_IDS] }, {
+                    take: PAGE_SIZE,
+                    skip: page * PAGE_SIZE,
+                    order: { created_at: "DESC" },
+                });
                 if (!sessions || sessions.length === 0)
                     break;
                 totalScanned += sessions.length;
@@ -361,8 +415,14 @@ async function processPayPalWebhookEvent(container, input) {
                     break;
             }
             if (!matchedSession && totalScanned >= MAX_PAGES * PAGE_SIZE) {
-                console.warn(`[PayPal] webhook: cartId fallback scan hit limit (${totalScanned} sessions). ` +
-                    `Event ${input.eventType} may be lost. Ensure custom_id is set on PayPal orders.`, { orderId, captureId });
+                // The matching session may exist beyond the scan window. Throwing a
+                // retryable error keeps the event in the retry queue (and eventually
+                // the dead-letter queue, which is observable) instead of silently
+                // dropping a money-state change.
+                console.warn(`[PayPal] webhook: cartId fallback scan hit limit (${totalScanned} sessions) ` +
+                    `for ${input.eventType}; scheduling retry. Ensure custom_id is set on PayPal orders.`, { orderId, captureId });
+                throw new Error(`cartId fallback scan limit reached (${totalScanned} sessions) without a match for ` +
+                    `order_id=${orderId ?? ""} capture_id=${captureId ?? ""} — will retry`);
             }
             if (matchedSession?.payment_collection_id) {
                 const colls = await paymentModule.listPaymentCollections({ id: [matchedSession.payment_collection_id] }, { take: 1 });
@@ -370,7 +430,12 @@ async function processPayPalWebhookEvent(container, input) {
             }
         }
         catch (e) {
+            // Lookup infrastructure failures (module resolution, DB) and the
+            // scan-limit case above are transient — rethrow so the event is retried
+            // instead of being processed without a cart and dead-lettered as
+            // "cart not found".
             console.warn(`[PayPal] webhook: cartId fallback lookup failed for ${input.eventType}:`, e instanceof Error ? e.message : e);
+            throw e;
         }
     }
     let sessionUpdated = false;

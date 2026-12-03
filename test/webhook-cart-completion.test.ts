@@ -49,7 +49,9 @@ type ContainerOpts = {
 function makeContainer(opts: ContainerOpts = {}) {
   const updatePaymentSession = vi.fn(async () => {})
   const paymentModule = {
-    listPaymentCollections: vi.fn(async () => [{ id: "paycol_1", cart_id: "cart_1" }]),
+    listPaymentCollections: vi.fn(async () => [
+      { id: "paycol_1", cart_id: "cart_1" },
+    ]),
     listPaymentSessions: vi.fn(async () => [
       {
         id: "ps_1",
@@ -111,12 +113,19 @@ describe("processPayPalWebhookEvent cart completion", () => {
     const { container, updatePaymentSession } = makeContainer()
     runCoreWorkflowMock.mockResolvedValue({ result: { id: "order_1" } })
 
-    const result = await processPayPalWebhookEvent(container, captureCompletedInput)
+    const result = await processPayPalWebhookEvent(
+      container,
+      captureCompletedInput
+    )
 
     expect(updatePaymentSession).toHaveBeenCalledTimes(1)
-    expect(runCoreWorkflowMock).toHaveBeenCalledWith(container, "complete-cart", {
-      id: "cart_1",
-    })
+    expect(runCoreWorkflowMock).toHaveBeenCalledWith(
+      container,
+      "complete-cart",
+      {
+        id: "cart_1",
+      }
+    )
     expect(result.sessionUpdated).toBe(true)
     expect(result.cartCompleted).toBe(true)
   })
@@ -126,7 +135,10 @@ describe("processPayPalWebhookEvent cart completion", () => {
       completedAtSequence: ["2026-01-01T00:00:00.000Z"],
     })
 
-    const result = await processPayPalWebhookEvent(container, captureCompletedInput)
+    const result = await processPayPalWebhookEvent(
+      container,
+      captureCompletedInput
+    )
 
     expect(runCoreWorkflowMock).not.toHaveBeenCalled()
     expect(result.cartCompleted).toBe(false)
@@ -136,7 +148,10 @@ describe("processPayPalWebhookEvent cart completion", () => {
     process.env.PAYPAL_WEBHOOK_COMPLETE_CART = "false"
     const { container } = makeContainer()
 
-    const result = await processPayPalWebhookEvent(container, captureCompletedInput)
+    const result = await processPayPalWebhookEvent(
+      container,
+      captureCompletedInput
+    )
 
     expect(runCoreWorkflowMock).not.toHaveBeenCalled()
     expect(result.cartCompleted).toBe(false)
@@ -165,7 +180,10 @@ describe("processPayPalWebhookEvent cart completion", () => {
       sessionStatus: "canceled",
     })
 
-    const result = await processPayPalWebhookEvent(container, captureCompletedInput)
+    const result = await processPayPalWebhookEvent(
+      container,
+      captureCompletedInput
+    )
 
     // canceled → captured is a disallowed transition AND completion is skipped.
     expect(updatePaymentSession).not.toHaveBeenCalled()
@@ -181,7 +199,10 @@ describe("processPayPalWebhookEvent cart completion", () => {
     })
     runCoreWorkflowMock.mockRejectedValue(new Error("Cart already completed"))
 
-    const result = await processPayPalWebhookEvent(container, captureCompletedInput)
+    const result = await processPayPalWebhookEvent(
+      container,
+      captureCompletedInput
+    )
 
     expect(result.cartCompleted).toBe(false)
     expect(result.sessionUpdated).toBe(true)
@@ -189,7 +210,9 @@ describe("processPayPalWebhookEvent cart completion", () => {
 
   it("re-throws a genuine completion failure so the retry schedule keeps it visible", async () => {
     const { container } = makeContainer({ completedAtSequence: [null, null] })
-    runCoreWorkflowMock.mockRejectedValue(new Error("inventory reservation failed"))
+    runCoreWorkflowMock.mockRejectedValue(
+      new Error("inventory reservation failed")
+    )
 
     await expect(
       processPayPalWebhookEvent(container, captureCompletedInput)

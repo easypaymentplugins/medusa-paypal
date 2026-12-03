@@ -1,4 +1,5 @@
 import type { SubscriberArgs, SubscriberConfig } from "@medusajs/framework";
+/** Emitted by the webhook route once an event is verified and persisted. */
 export declare const PAYPAL_WEBHOOK_RECEIVED_EVENT = "paypal.webhook.received";
 /**
  * Asynchronous PayPal webhook processing.

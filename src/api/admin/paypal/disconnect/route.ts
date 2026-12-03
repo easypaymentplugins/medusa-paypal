@@ -1,6 +1,7 @@
 import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
 import type PayPalModuleService from "../../../../modules/paypal/service"
 
+/** POST /admin/paypal/disconnect — drop the active environment's credentials. */
 export async function POST(req: MedusaRequest, res: MedusaResponse) {
   try {
     const paypal = req.scope.resolve<PayPalModuleService>("paypal_onboarding")

@@ -27,13 +27,18 @@ const STALE_PROCESSING_MS = (() => {
 // there is no unlock to pair (and no risk of a leaked lock).
 const RETRY_ADVISORY_LOCK_KEY = 838907812
 
+/**
+ * Scheduled job: re-process failed webhook events whose backoff has elapsed
+ * and recover events stuck in "processing". Events that exhaust
+ * `MAX_WEBHOOK_ATTEMPTS` (or fail non-retryably) are dead-lettered.
+ */
 export default async function paypalWebhookRetry(container: MedusaContainer) {
   // Run the sweep under a Postgres advisory lock so that with multiple server
   // instances running this cron, only one drains the queue per cycle (each
   // event is processed at most once). Falls back to running directly if the
   // raw connection isn't resolvable, so the job degrades gracefully rather
   // than breaking.
-  let pg: any = null
+  let pg: any
   try {
     pg = container.resolve(ContainerRegistrationKeys.PG_CONNECTION)
   } catch {
@@ -53,13 +58,18 @@ export default async function paypalWebhookRetry(container: MedusaContainer) {
       )
       const locked = res?.rows?.[0]?.locked ?? res?.[0]?.locked ?? false
       if (!locked) {
-        console.info("[PayPal] webhook-retry: another instance holds the lock, skipping")
+        console.info(
+          "[PayPal] webhook-retry: another instance holds the lock, skipping"
+        )
         return
       }
       await runRetrySweep(container)
     })
   } catch (e: any) {
-    console.warn("[PayPal] webhook-retry: advisory lock path failed, running unlocked:", e?.message)
+    console.warn(
+      "[PayPal] webhook-retry: advisory lock path failed, running unlocked:",
+      e?.message
+    )
     await runRetrySweep(container)
   }
 }
@@ -131,6 +141,15 @@ async function attemptRetry(
       attempts: attemptCount,
     })
     await paypal.recordMetric("webhook_dead_letter").catch(() => {})
+    // Dead-lettered money events need a human: push to the configured alert
+    // webhooks (no-op when none are configured).
+    await paypal
+      .sendAlert({
+        type: "webhook_dead_letter",
+        message: `PayPal webhook ${event.event_type} dead-lettered after ${attemptCount} attempts`,
+        metadata: { id: event.id, event_id: event.event_id },
+      })
+      .catch(() => {})
     return
   }
 
@@ -163,7 +182,10 @@ async function attemptRetry(
 
   try {
     const payload = (event.payload || {}) as Record<string, any>
-    const processed = await processPayPalWebhookEvent(container, { eventType, payload })
+    const processed = await processPayPalWebhookEvent(container, {
+      eventType,
+      payload,
+    })
 
     await paypal
       .updateWebhookEventRecord({
@@ -171,7 +193,10 @@ async function attemptRetry(
         status: "processed",
         processed_at: new Date(),
         resource_id:
-          processed.refundId || processed.captureId || processed.orderId || null,
+          processed.refundId ||
+          processed.captureId ||
+          processed.orderId ||
+          null,
       })
       .catch(() => {})
 
@@ -212,6 +237,13 @@ async function attemptRetry(
         error: error?.message,
       })
       await paypal.recordMetric("webhook_dead_letter").catch(() => {})
+      await paypal
+        .sendAlert({
+          type: "webhook_dead_letter",
+          message: `PayPal webhook ${eventType} dead-lettered: ${error?.message || error}`,
+          metadata: { id: event.id, attempt: nextAttempt, retryable },
+        })
+        .catch(() => {})
     } else {
       const nextRetry = computeNextRetryAt(nextAttempt)
       await paypal

@@ -5,6 +5,7 @@ type Body = {
   environment?: "sandbox" | "live"
 }
 
+/** GET /admin/paypal/environment — the active environment (`sandbox` | `live`). */
 export async function GET(req: MedusaRequest, res: MedusaResponse) {
   try {
     const paypal = req.scope.resolve<PayPalModuleService>("paypal_onboarding")
@@ -18,6 +19,7 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
   }
 }
 
+/** POST /admin/paypal/environment — switch environment and return the new status. */
 export async function POST(req: MedusaRequest, res: MedusaResponse) {
   try {
     const paypal = req.scope.resolve<PayPalModuleService>("paypal_onboarding")

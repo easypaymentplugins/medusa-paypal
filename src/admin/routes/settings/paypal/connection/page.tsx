@@ -8,10 +8,31 @@ import React, {
 } from "react"
 import { defineRouteConfig } from "@medusajs/admin-sdk"
 import PayPalTabs from "../_components/Tabs"
+import MerchantStatusNotices from "../_components/MerchantStatusNotices"
 
 export const config = defineRouteConfig({
   label: "PayPal Connection",
 })
+
+const SESSION_EXPIRED_MESSAGE =
+  "Your admin session has expired. Reload this page and log in again."
+
+/**
+ * What to show for a failed admin API call. The raw response body is JSON such
+ * as {"message":"Unauthorized"}, which means nothing to a merchant.
+ */
+function describeFailure(status: number, body: string, fallback: string) {
+  if (status === 401) return SESSION_EXPIRED_MESSAGE
+  try {
+    const message = JSON.parse(body)?.message
+    if (typeof message === "string" && message.trim()) return message.trim()
+  } catch {
+    // not JSON: fall through
+  }
+  const text = body.trim()
+  // An HTML error page is no better than the raw JSON.
+  return text && !text.startsWith("<") ? text.slice(0, 300) : fallback
+}
 
 // Let partner.js own the entire onboarding flow: it opens PayPal's mini-browser
 // itself (synchronously inside the click, so no new tab / no popup block), it
@@ -24,13 +45,33 @@ export const config = defineRouteConfig({
 const PARTNER_JS_URL =
   "https://www.paypal.com/webapps/merchantboarding/js/lib/lightbox/partner.js"
 
+const PARTNER_SCRIPT_ID = "paypal-partner-js"
+
+// Script tags partner.js adds while it bootstraps: its ramp config, then the
+// mini-browser implementation (legacy signup.js, or the zoid build).
+const PARTNER_HELPER_SCRIPT_IDS = [
+  "rampConfig-js",
+  "signup-js",
+  "zoidMiniBrowser-js",
+]
+
+const MINI_BROWSER_POLL_MS = 50
+const MINI_BROWSER_POLL_ATTEMPTS = 200 // ~10s
+
+type MiniBrowserApi = {
+  init?: () => void
+  closeFlow?: () => void
+  startFlow?: unknown
+  component?: unknown
+}
+
 declare global {
   interface Window {
     PAYPAL?: {
       apps?: {
         Signup?: {
-          miniBrowser?: { init?: () => void; closeFlow?: () => void }
-          MiniBrowser?: { init?: () => void; closeFlow?: () => void }
+          miniBrowser?: MiniBrowserApi
+          MiniBrowser?: MiniBrowserApi
         }
       }
     }
@@ -38,7 +79,76 @@ declare global {
   }
 }
 
+function getMiniBrowser(): MiniBrowserApi | undefined {
+  const signup = window.PAYPAL?.apps?.Signup
+  return signup?.MiniBrowser || signup?.miniBrowser
+}
+
+/**
+ * partner.js itself only installs a placeholder `MiniBrowser` whose `init` does
+ * nothing but re-arm a timer. The implementation that binds the connect button
+ * and opens the popup arrives later, from a script partner.js loads in turn.
+ * `PAYPAL.apps.Signup` existing is therefore NOT enough to call the page ready.
+ */
+function isMiniBrowserReady(): boolean {
+  const mb = getMiniBrowser()
+  return typeof mb?.startFlow === "function" || !!mb?.component
+}
+
+// Shared across mounts of this page within one admin session, so a quick
+// leave-and-return reuses the load in flight instead of starting a second one.
+let miniBrowserLoad: Promise<boolean> | null = null
+
+/**
+ * Load PayPal's mini-browser, resolving to whether it is usable.
+ *
+ * partner.js must run at most once per working mini-browser: running it again
+ * resets `PAYPAL.apps.Signup` to the placeholder, and because its helper script
+ * tags are still in the document it never reloads the implementation. That left
+ * the connect button a plain link, so a click navigated the whole admin to
+ * PayPal instead of opening the popup. So: reuse a ready mini-browser, and
+ * otherwise start from a clean slate by dropping every stale tag first.
+ */
+function loadMiniBrowser(): Promise<boolean> {
+  if (isMiniBrowserReady()) return Promise.resolve(true)
+  if (miniBrowserLoad) return miniBrowserLoad
+
+  miniBrowserLoad = new Promise<boolean>((resolve) => {
+    for (const id of [PARTNER_SCRIPT_ID, ...PARTNER_HELPER_SCRIPT_IDS]) {
+      document.getElementById(id)?.remove()
+    }
+
+    const script = document.createElement("script")
+    script.id = PARTNER_SCRIPT_ID
+    script.src = PARTNER_JS_URL
+    script.async = true
+    document.head.appendChild(script)
+
+    let attempts = 0
+    const poll = () => {
+      if (isMiniBrowserReady()) {
+        miniBrowserLoad = null
+        resolve(true)
+        return
+      }
+      attempts++
+      if (attempts >= MINI_BROWSER_POLL_ATTEMPTS) {
+        miniBrowserLoad = null
+        resolve(false)
+        return
+      }
+      setTimeout(poll, MINI_BROWSER_POLL_MS)
+    }
+    poll()
+  })
+
+  return miniBrowserLoad
+}
+
 const SERVICE_URL = "/admin/paypal/onboarding-link"
+
+// Generated onboarding URLs are cached in localStorage per environment so a
+// page reload doesn't mint a new partner-referral session every time.
 const CACHE_PREFIX = "pp_onboard_cache"
 const CACHE_EXPIRY = 6 * 60 * 60 * 1000 // 6 hours
 
@@ -73,7 +183,10 @@ function readCachedUrl(env: Env): string | null {
 
 function writeCachedUrl(env: Env, url: string) {
   try {
-    localStorage.setItem(cacheKeyFor(env), JSON.stringify({ url, ts: Date.now() }))
+    localStorage.setItem(
+      cacheKeyFor(env),
+      JSON.stringify({ url, ts: Date.now() })
+    )
   } catch {
     /* ignore */
   }
@@ -92,6 +205,14 @@ function clearCachedUrl(env?: Env) {
   }
 }
 
+/**
+ * Settings → PayPal → PayPal Connection.
+ *
+ * Drives partner onboarding through PayPal's `partner.js` mini-browser, with
+ * a manual client-id/secret fallback, per-environment (sandbox/live)
+ * switching, and status polling so the page flips to "connected" even when
+ * the popup's completion callback never reaches the opener.
+ */
 export default function PayPalConnectionPage() {
   const [env, setEnv] = useState<Env>("live")
   const [envReady, setEnvReady] = useState(false)
@@ -118,6 +239,10 @@ export default function PayPalConnectionPage() {
   const runIdRef = useRef(0)
   const currentRunId = useRef(0)
   const completedRef = useRef(false)
+  // Which mini-browser instance each connect button element was bound with.
+  const boundButtonsRef = useRef(
+    new WeakMap<HTMLAnchorElement, MiniBrowserApi>()
+  )
 
   // Long-lived listeners/timers read the current env through a ref so they never
   // capture a stale value from the render that registered them.
@@ -242,7 +367,13 @@ export default function PayPalConnectionPage() {
 
         if (!res.ok) {
           const txt = await res.text().catch(() => "")
-          throw new Error(txt || `Onboarding exchange failed (${res.status})`)
+          throw new Error(
+            describeFailure(
+              res.status,
+              txt,
+              `Onboarding exchange failed (${res.status})`
+            )
+          )
         }
 
         closeMiniBrowser()
@@ -274,52 +405,52 @@ export default function PayPalConnectionPage() {
     [closeMiniBrowser, stopStatusPolling]
   )
 
-  // Bind partner.js to the connect button once it has a real onboarding URL.
+  // True when PayPal's click handler is on the connect button as it exists now.
+  // The button is a new element after a disconnect or a return to this page, and
+  // a plain link without that handler navigates the whole admin to PayPal.
+  const isConnectButtonBound = useCallback(() => {
+    const anchor = paypalButtonRef.current
+    const mb = getMiniBrowser()
+    return (
+      !!anchor &&
+      !!mb &&
+      isMiniBrowserReady() &&
+      boundButtonsRef.current.get(anchor) === mb
+    )
+  }, [])
+
+  // Bind PayPal's mini-browser to the connect button once it has a real
+  // onboarding URL. Returns whether the button is bound afterwards.
   const initPartner = useCallback(() => {
-    const signup = window.PAYPAL?.apps?.Signup
-    const init =
-      (signup?.miniBrowser && signup.miniBrowser.init) ||
-      (signup?.MiniBrowser && signup.MiniBrowser.init)
-    if (typeof init === "function") {
-      try {
-        init()
-      } catch (e) {
-        console.error("[paypal] partner.js init failed:", e)
-      }
+    const anchor = paypalButtonRef.current
+    const mb = getMiniBrowser()
+    if (!anchor || !mb || !isMiniBrowserReady()) return false
+    // init() adds another click handler to every [data-paypal-button] each time
+    // it runs, so call it once per button element (and per mini-browser).
+    if (boundButtonsRef.current.get(anchor) === mb) return true
+    if (typeof mb.init !== "function") return false
+    try {
+      mb.init()
+      boundButtonsRef.current.set(anchor, mb)
+      return true
+    } catch (e) {
+      console.error("[paypal] partner.js init failed:", e)
+      return false
     }
   }, [])
 
-  // Load partner.js once for the lifetime of the page.
+  // Start loading PayPal's mini-browser as soon as the page mounts. partner.js
+  // needs a [data-paypal-button] in the document to finish bootstrapping; both
+  // the connected and the not-connected view render one. Nothing is removed on
+  // unmount: see loadMiniBrowser for why partner.js must not run twice.
   useEffect(() => {
-    const existingScript = document.getElementById("paypal-partner-js")
-    if (existingScript) return
-
-    const preloadHref = PARTNER_JS_URL
-    let preloadLink: HTMLLinkElement | null = null
-    if (!document.head.querySelector(`link[rel="preload"][href="${preloadHref}"]`)) {
-      preloadLink = document.createElement("link")
-      preloadLink.rel = "preload"
-      preloadLink.href = preloadHref
-      preloadLink.as = "script"
-      document.head.appendChild(preloadLink)
-    }
-
-    const ppScript = document.createElement("script")
-    ppScript.id = "paypal-partner-js"
-    ppScript.src = preloadHref
-    ppScript.async = true
-    document.head.appendChild(ppScript)
-
-    return () => {
-      if (preloadLink?.parentNode) preloadLink.parentNode.removeChild(preloadLink)
-      if (ppScript.parentNode) ppScript.parentNode.removeChild(ppScript)
-    }
+    void loadMiniBrowser()
   }, [])
 
   // Put the (cached or freshly generated) onboarding URL on the button, then wait
-  // for partner.js to be present before showing the button + initializing it. The
-  // button is only revealed once partner.js is ready, which is what guarantees
-  // the first click opens the mini-browser popup (never a new tab).
+  // for PayPal's mini-browser to be loaded and bound before showing the button.
+  // Revealing it only once bound is what guarantees a click opens the popup
+  // (never a new tab, never a full-page redirect).
   const activatePayPal = useCallback(
     (url: string, runId: number) => {
       if (paypalButtonRef.current) {
@@ -327,27 +458,20 @@ export default function PayPalConnectionPage() {
       }
       setFinalUrl(url)
 
-      let attempts = 0
-      const MAX_ATTEMPTS = 200 // ~10s
-
-      const tryInit = () => {
+      void (async () => {
+        // One retry: a load that was in flight while this page was not mounted
+        // finds no connect button, never finishes, and has to be restarted.
+        const loaded = (await loadMiniBrowser()) || (await loadMiniBrowser())
         if (runId !== currentRunId.current) return
-        if (window.PAYPAL?.apps?.Signup) {
-          initPartner()
-          setConnState("ready")
-          return
-        }
-        attempts++
-        if (attempts >= MAX_ATTEMPTS) {
+        if (!paypalButtonRef.current) return
+        if (!loaded || !initPartner()) {
           showError(
             "PayPal partner script failed to load. Please refresh and try again."
           )
           return
         }
-        setTimeout(tryInit, 50)
-      }
-
-      tryInit()
+        setConnState("ready")
+      })()
     },
     [initPartner, showError]
   )
@@ -356,7 +480,8 @@ export default function PayPalConnectionPage() {
     async (targetEnv: Env, runId: number) => {
       if (initLoaderRef.current) {
         const loaderText = initLoaderRef.current.querySelector("#loader-text")
-        if (loaderText) loaderText.textContent = "Generating onboarding session..."
+        if (loaderText)
+          loaderText.textContent = "Generating onboarding session..."
       }
 
       try {
@@ -479,34 +604,21 @@ export default function PayPalConnectionPage() {
     }
   }, [completeOnboarding])
 
-  // The return_url bridge (/store/paypal/onboard-return), which runs inside the
-  // popup after PayPal redirects to it, posts its params back here. The bridge has
-  // already exchanged credentials server-side, so we just refresh status to flip
-  // to "connected" and close the popup. If for some reason credentials aren't yet
-  // saved but PayPal forwarded an authCode/sharedId, complete it from here too.
+  // The return_url bridge (/hooks/paypal/onboard-return), which runs inside the
+  // popup after PayPal redirects to it, posts a message back here once it has
+  // exchanged the credentials server-side. The message only triggers a status
+  // refresh: any window can post to this page, so credentials carried in a
+  // message are never exchanged from here.
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
-      const data = event?.data as
-        | { source?: string; params?: Record<string, string> }
-        | undefined
+      const data = event?.data as { source?: string } | undefined
       if (!data || data.source !== "paypal-onboarding-return") return
-
-      const params = data.params || {}
-      const authCode = params.authCode || params.auth_code
-      const sharedId = params.sharedId || params.shared_id
-      const activeEnv = envRef.current
-
-      void (async () => {
-        const connected = await refreshStatusAndMaybeConnect(activeEnv)
-        if (!connected && authCode && sharedId) {
-          await completeOnboarding(authCode, sharedId)
-        }
-      })()
+      void refreshStatusAndMaybeConnect(envRef.current)
     }
 
     window.addEventListener("message", onMessage)
     return () => window.removeEventListener("message", onMessage)
-  }, [completeOnboarding, refreshStatusAndMaybeConnect])
+  }, [refreshStatusAndMaybeConnect])
 
   // Always stop polling when the component unmounts.
   useEffect(() => stopStatusPolling, [stopStatusPolling])
@@ -545,6 +657,16 @@ export default function PayPalConnectionPage() {
       e.preventDefault()
       return
     }
+    // Safety net: without PayPal's handler this click would follow the link and
+    // take the whole admin to PayPal. Stop it, bind again, and let the next
+    // click open the popup.
+    if (!isConnectButtonBound()) {
+      e.preventDefault()
+      currentRunId.current = ++runIdRef.current
+      setConnState("loading")
+      activatePayPal(finalUrl, currentRunId.current)
+      return
+    }
     completedRef.current = false
     startStatusPolling()
   }
@@ -569,7 +691,13 @@ export default function PayPalConnectionPage() {
 
       if (!res.ok) {
         const txt = await res.text().catch(() => "")
-        throw new Error(txt || `Save credentials failed (${res.status})`)
+        throw new Error(
+          describeFailure(
+            res.status,
+            txt,
+            `Save credentials failed (${res.status})`
+          )
+        )
       }
 
       const statusRes = await fetch(`${STATUS_ENDPOINT}?environment=${env}`, {
@@ -614,7 +742,9 @@ export default function PayPalConnectionPage() {
 
       if (!res.ok) {
         const t = await res.text().catch(() => "")
-        throw new Error(t || `Disconnect failed (${res.status})`)
+        throw new Error(
+          describeFailure(res.status, t, `Disconnect failed (${res.status})`)
+        )
       }
 
       clearCachedUrl(env)
@@ -624,7 +754,10 @@ export default function PayPalConnectionPage() {
       await fetchFreshLink(env, currentRunId.current)
     } catch (e: any) {
       console.error(e)
-      setConnState("error")
+      // Nothing was disconnected. Show the account as it still is rather than
+      // the "not connected" view this handler switched to before the call.
+      const stillConnected = await refreshStatusAndMaybeConnect(env)
+      if (!stillConnected) setConnState("error")
       setError(e?.message || "Failed to disconnect.")
     } finally {
       setOnboardingInProgress(false)
@@ -657,7 +790,9 @@ export default function PayPalConnectionPage() {
       <div className="flex flex-col gap-6">
         <div className="flex items-start justify-between gap-4">
           <div>
-            <h1 className="text-xl font-semibold text-ui-fg-base">PayPal Gateway By Easy Payment</h1>
+            <h1 className="text-xl font-semibold text-ui-fg-base">
+              PayPal Gateway By Easy Payment
+            </h1>
           </div>
         </div>
 
@@ -679,14 +814,31 @@ export default function PayPalConnectionPage() {
             </div>
 
             <div className="text-sm font-medium pt-2">
-              {env === "sandbox" ? "Connect to PayPal (Sandbox)" : "Connect to PayPal"}
+              {env === "sandbox"
+                ? "Connect to PayPal (Sandbox)"
+                : "Connect to PayPal"}
             </div>
 
             <div className="max-w-xl">
               {connState === "connected" ? (
                 <div>
-                  <div className="text-sm text-green-600 bg-green-50 p-3 rounded border border-green-200">
-                    ✅ Successfully connected to PayPal!
+                  <div className="flex items-center gap-2 text-sm text-green-600 bg-green-50 p-3 rounded border border-green-200">
+                    <svg
+                      width="16"
+                      height="16"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                      style={{ flexShrink: 0 }}
+                    >
+                      <circle cx="12" cy="12" r="10" />
+                      <path d="m8 12 3 3 5-6" />
+                    </svg>
+                    <span>Successfully connected to PayPal</span>
                     <a
                       data-paypal-button="true"
                       data-paypal-onboard-complete="onboardingCallback"
@@ -695,6 +847,12 @@ export default function PayPalConnectionPage() {
                     >
                       PayPal
                     </a>
+                  </div>
+                  <div className="mt-3">
+                    <MerchantStatusNotices
+                      environment={env}
+                      reloadKey={statusInfo?.seller_client_id_masked || ""}
+                    />
                   </div>
                   <div className="mt-3 rounded-md border border-ui-border-base bg-ui-bg-subtle p-3 text-xs text-ui-fg-subtle">
                     <div className="font-medium text-ui-fg-base">
@@ -707,6 +865,14 @@ export default function PayPalConnectionPage() {
                       </span>
                     </div>
                   </div>
+                  {error ? (
+                    <div
+                      role="alert"
+                      className="mt-3 text-left text-xs bg-red-50 text-red-600 p-3 border border-red-200 rounded"
+                    >
+                      {error}
+                    </div>
+                  ) : null}
                   <div className="mt-3 flex items-center gap-2">
                     <button
                       type="button"
@@ -735,7 +901,9 @@ export default function PayPalConnectionPage() {
                     </span>
                   </div>
 
-                  <div className={`${connState === "ready" ? "block" : "hidden"}`}>
+                  <div
+                    className={`${connState === "ready" ? "block" : "hidden"}`}
+                  >
                     <a
                       ref={(node) => {
                         paypalButtonRef.current = node
@@ -748,7 +916,9 @@ export default function PayPalConnectionPage() {
                       onClick={handleConnectClick}
                       className="transition-fg relative inline-flex w-fit items-center justify-center overflow-hidden rounded-md outline-none no-underline shadow-buttons-neutral text-ui-fg-base bg-ui-button-neutral after:transition-fg after:absolute after:inset-0 after:content-[''] after:button-neutral-gradient hover:bg-ui-button-neutral-hover hover:after:button-neutral-hover-gradient active:bg-ui-button-neutral-pressed active:after:button-neutral-pressed-gradient focus-visible:shadow-buttons-neutral-focus disabled:bg-ui-bg-disabled disabled:border-ui-border-base disabled:text-ui-fg-disabled disabled:shadow-buttons-neutral disabled:after:hidden txt-compact-small-plus px-3 py-1.5"
                       style={{
-                        cursor: onboardingInProgress ? "not-allowed" : "pointer",
+                        cursor: onboardingInProgress
+                          ? "not-allowed"
+                          : "pointer",
                         opacity: onboardingInProgress ? 0.6 : 1,
                         pointerEvents: onboardingInProgress ? "none" : "auto",
                       }}
@@ -783,7 +953,9 @@ export default function PayPalConnectionPage() {
                     </div>
                   </div>
 
-                  <div className={`${connState === "ready" ? "hidden" : "block"} mt-3`}>
+                  <div
+                    className={`${connState === "ready" ? "hidden" : "block"} mt-3`}
+                  >
                     <button
                       type="button"
                       onClick={() => setShowManual(!showManual)}
@@ -811,7 +983,12 @@ export default function PayPalConnectionPage() {
               <div className="md:col-span-2">
                 <div className="ml-[260px] max-w-xl mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
                   <div className="flex flex-col gap-1">
-                    <label htmlFor="pp-manual-client-id" className="text-sm font-medium">Client ID</label>
+                    <label
+                      htmlFor="pp-manual-client-id"
+                      className="text-sm font-medium"
+                    >
+                      Client ID
+                    </label>
                     <input
                       id="pp-manual-client-id"
                       type="text"
@@ -820,13 +997,20 @@ export default function PayPalConnectionPage() {
                       disabled={onboardingInProgress}
                       className="rounded-md border border-ui-border-base bg-transparent px-3 py-2 text-sm disabled:opacity-50"
                       placeholder={
-                        env === "sandbox" ? "Sandbox Client ID" : "Live Client ID"
+                        env === "sandbox"
+                          ? "Sandbox Client ID"
+                          : "Live Client ID"
                       }
                     />
                   </div>
 
                   <div className="flex flex-col gap-1">
-                    <label htmlFor="pp-manual-secret" className="text-sm font-medium">Secret</label>
+                    <label
+                      htmlFor="pp-manual-secret"
+                      className="text-sm font-medium"
+                    >
+                      Secret
+                    </label>
                     <input
                       id="pp-manual-secret"
                       type="password"
@@ -834,7 +1018,9 @@ export default function PayPalConnectionPage() {
                       onChange={(e) => setSecret(e.target.value)}
                       disabled={onboardingInProgress}
                       className="rounded-md border border-ui-border-base bg-transparent px-3 py-2 text-sm disabled:opacity-50"
-                      placeholder={env === "sandbox" ? "Sandbox Secret" : "Live Secret"}
+                      placeholder={
+                        env === "sandbox" ? "Sandbox Secret" : "Live Secret"
+                      }
                     />
                   </div>
 
@@ -855,8 +1041,32 @@ export default function PayPalConnectionPage() {
                         </a>{" "}
                         and sign in or create an account.
                       </li>
-                      <li>Select <span className="font-medium text-ui-fg-base">Apps & Credentials</span>, then choose <span className="font-medium text-ui-fg-base">Create App</span> if you need a new project.</li>
-                      <li>Copy your app's <span className="font-medium text-ui-fg-base">Client ID</span> and <span className="font-medium text-ui-fg-base">Secret</span>, paste them above, then click <span className="font-medium text-ui-fg-base">Save credentials</span>.</li>
+                      <li>
+                        Select{" "}
+                        <span className="font-medium text-ui-fg-base">
+                          Apps & Credentials
+                        </span>
+                        , then choose{" "}
+                        <span className="font-medium text-ui-fg-base">
+                          Create App
+                        </span>{" "}
+                        if you need a new project.
+                      </li>
+                      <li>
+                        Copy your app's{" "}
+                        <span className="font-medium text-ui-fg-base">
+                          Client ID
+                        </span>{" "}
+                        and{" "}
+                        <span className="font-medium text-ui-fg-base">
+                          Secret
+                        </span>
+                        , paste them above, then click{" "}
+                        <span className="font-medium text-ui-fg-base">
+                          Save credentials
+                        </span>
+                        .
+                      </li>
                     </ol>
                   </div>
 

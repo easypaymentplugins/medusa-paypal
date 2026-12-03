@@ -1,42 +1,41 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.PARTNER_SELLER_NONCE = void 0;
 exports.getPayPalConfig = getPayPalConfig;
-const crypto_1 = require("crypto");
+const partner_1 = require("../utils/partner");
+/**
+ * The seller nonce the hosted partner service (`partnerServiceUrl`) embeds in
+ * every partner-referral it creates. The onboarding token exchange sends it as
+ * the PKCE `code_verifier`, so it MUST equal the value the referral was minted
+ * with — the link request does not send a nonce, so a locally generated one
+ * makes every exchange fail with invalid_grant. It is not a secret: the
+ * single-use authCode and sharedId are what protect the exchange.
+ * Only override PAYPAL_SELLER_NONCE together with your own partner service.
+ */
+exports.PARTNER_SELLER_NONCE = "a1233wtergfsdt4365tzrshgfbaewa36AGa1233wtergfsdt4365tzrshgfbaewa36AG";
 const STATIC_CFG = {
-    partnerServiceUrl: "https://mbjtechnolabs.com/ppcp-seller-onboarding/seller-onboarding.php?from=medusa",
+    partnerServiceUrl: "https://mbjtechnolabs.com/medusa-seller-onboarding/seller-onboarding.php?from=medusa",
     partnerJsUrl: "https://www.paypal.com/webapps/merchantboarding/js/lib/lightbox/partner.js",
     backendUrl: "http://localhost:9000",
-    sellerNonce: "",
-    bnCode: "MBJTechnolabs_SI_SPB",
+    sellerNonce: exports.PARTNER_SELLER_NONCE,
+    bnCode: partner_1.PAYPAL_PARTNER_ATTRIBUTION_ID,
     partnerMerchantIdSandbox: "K6QLN2LPGQRHL",
     partnerMerchantIdLive: "GT5R877JNBPLL",
     alertWebhookUrls: [],
 };
-let warnedGeneratedNonce = false;
-function generateSellerNonce() {
-    // The nonce doubles as the OAuth code_verifier for the onboarding exchange,
-    // so every instance must agree on it. It is persisted into settings on first
-    // boot, but two instances booting simultaneously can race to persist
-    // different generated values — an onboarding link minted against the losing
-    // nonce then fails its token exchange with an opaque invalid_grant. Pinning
-    // PAYPAL_SELLER_NONCE removes the race entirely.
-    if (!warnedGeneratedNonce) {
-        warnedGeneratedNonce = true;
-        console.warn("[PayPal] PAYPAL_SELLER_NONCE is not set — generating a random seller nonce. " +
-            "For multi-instance deployments, set PAYPAL_SELLER_NONCE to a fixed random string " +
-            "so all instances share the same onboarding code_verifier.");
-    }
-    return (0, crypto_1.randomBytes)(32).toString("hex");
-}
+/** Resolve the module configuration from the environment. */
 function getPayPalConfig() {
     const backendUrl = process.env.MEDUSA_BACKEND_URL || STATIC_CFG.backendUrl;
+    const partnerServiceUrl = process.env.PAYPAL_PARTNER_SERVICE_URL || STATIC_CFG.partnerServiceUrl;
     return {
         ...STATIC_CFG,
-        partnerServiceUrl: process.env.PAYPAL_PARTNER_SERVICE_URL || STATIC_CFG.partnerServiceUrl,
+        partnerServiceUrl,
         backendUrl,
-        sellerNonce: process.env.PAYPAL_SELLER_NONCE || generateSellerNonce(),
-        partnerMerchantIdSandbox: process.env.PAYPAL_PARTNER_MERCHANT_ID_SANDBOX || STATIC_CFG.partnerMerchantIdSandbox,
-        partnerMerchantIdLive: process.env.PAYPAL_PARTNER_MERCHANT_ID_LIVE || STATIC_CFG.partnerMerchantIdLive,
+        sellerNonce: process.env.PAYPAL_SELLER_NONCE || STATIC_CFG.sellerNonce,
+        partnerMerchantIdSandbox: process.env.PAYPAL_PARTNER_MERCHANT_ID_SANDBOX ||
+            STATIC_CFG.partnerMerchantIdSandbox,
+        partnerMerchantIdLive: process.env.PAYPAL_PARTNER_MERCHANT_ID_LIVE ||
+            STATIC_CFG.partnerMerchantIdLive,
         alertWebhookUrls: (process.env.PAYPAL_ALERT_WEBHOOK_URLS || "")
             .split(",")
             .map((url) => url.trim())

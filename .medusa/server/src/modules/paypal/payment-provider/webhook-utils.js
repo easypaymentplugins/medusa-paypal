@@ -44,13 +44,6 @@ function resolveAmount(resource) {
     const parsed = Number(value);
     return Number.isFinite(parsed) ? parsed : undefined;
 }
-function resolveCurrencyCode(resource) {
-    const amount = resource?.amount ||
-        resource?.purchase_units?.[0]?.amount ||
-        resource?.purchase_units?.[0]?.payments?.captures?.[0]?.amount ||
-        resource?.purchase_units?.[0]?.payments?.authorizations?.[0]?.amount;
-    return amount?.currency_code || undefined;
-}
 function resolveEventType(payload) {
     const raw = payload;
     return raw?.event_type || raw?.eventType;

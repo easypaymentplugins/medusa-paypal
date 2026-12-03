@@ -7,6 +7,7 @@ import {
   processPayPalWebhookEvent,
 } from "../modules/paypal/webhook-processor"
 
+/** Emitted by the webhook route once an event is verified and persisted. */
 export const PAYPAL_WEBHOOK_RECEIVED_EVENT = "paypal.webhook.received"
 
 /**
@@ -32,7 +33,10 @@ export default async function paypalWebhookProcessHandler({
 
   let record: any
   try {
-    const rows = await paypal.listPayPalWebhookEvents({ id: [recordId] }, { take: 1 })
+    const rows = await paypal.listPayPalWebhookEvents(
+      { id: [recordId] },
+      { take: 1 }
+    )
     record = rows?.[0]
   } catch (e: any) {
     console.error("[PayPal] webhook subscriber: failed to load event", {
@@ -43,7 +47,9 @@ export default async function paypalWebhookProcessHandler({
   }
 
   if (!record) {
-    console.warn("[PayPal] webhook subscriber: event not found", { id: recordId })
+    console.warn("[PayPal] webhook subscriber: event not found", {
+      id: recordId,
+    })
     return
   }
 
@@ -58,14 +64,21 @@ export default async function paypalWebhookProcessHandler({
 
   if (!isAllowedEventType(eventType)) {
     await paypal
-      .updateWebhookEventRecord({ id: recordId, status: "ignored", processed_at: new Date() })
+      .updateWebhookEventRecord({
+        id: recordId,
+        status: "ignored",
+        processed_at: new Date(),
+      })
       .catch(() => {})
     return
   }
 
   try {
     const payload = (record.payload || {}) as Record<string, any>
-    const processed = await processPayPalWebhookEvent(container, { eventType, payload })
+    const processed = await processPayPalWebhookEvent(container, {
+      eventType,
+      payload,
+    })
 
     await paypal
       .updateWebhookEventRecord({
@@ -73,7 +86,10 @@ export default async function paypalWebhookProcessHandler({
         status: "processed",
         processed_at: new Date(),
         resource_id:
-          processed.refundId || processed.captureId || processed.orderId || null,
+          processed.refundId ||
+          processed.captureId ||
+          processed.orderId ||
+          null,
       })
       .catch(() => {})
 
@@ -116,6 +132,17 @@ export default async function paypalWebhookProcessHandler({
       .catch(() => {})
 
     await paypal.recordMetric("webhook_failed").catch(() => {})
+
+    if (!retryable) {
+      // Straight to dead-letter with no retry coming — alert immediately.
+      await paypal
+        .sendAlert({
+          type: "webhook_dead_letter",
+          message: `PayPal webhook ${eventType} dead-lettered (non-retryable): ${e?.message || e}`,
+          metadata: { id: recordId, event_id: record.event_id },
+        })
+        .catch(() => {})
+    }
 
     console.error("[PayPal] webhook: processing failed (async)", {
       id: recordId,

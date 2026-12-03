@@ -1,3 +1,8 @@
+/**
+ * The merchant's PayPal connection. A single row is used; per-environment
+ * (sandbox/live) credentials live under `metadata.credentials.<env>` while the
+ * `seller_*` columns mirror the currently active environment for querying.
+ */
 declare const PayPalConnection: import("@medusajs/framework/utils").DmlEntity<import("@medusajs/framework/utils").DMLEntitySchemaBuilder<{
     id: import("@medusajs/framework/utils").PrimaryKeyModifier<string, import("@medusajs/framework/utils").IdProperty>;
     environment: import("@medusajs/framework/utils").TextProperty;

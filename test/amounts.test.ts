@@ -75,8 +75,12 @@ describe("toAmountNumber", () => {
   })
 
   it("throws on a blank BigNumber value instead of returning 0", () => {
-    expect(() => toAmountNumber({ value: "" })).toThrow(/unparseable BigNumber value/)
-    expect(() => toAmountNumber({ value: "  " })).toThrow(/unparseable BigNumber value/)
+    expect(() => toAmountNumber({ value: "" })).toThrow(
+      /unparseable BigNumber value/
+    )
+    expect(() => toAmountNumber({ value: "  " })).toThrow(
+      /unparseable BigNumber value/
+    )
   })
 
   it("reads a Medusa BigNumber instance (numeric getter)", () => {

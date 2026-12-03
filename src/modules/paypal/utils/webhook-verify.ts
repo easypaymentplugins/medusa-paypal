@@ -59,3 +59,57 @@ export function resolveWebhookEventJson(
   }
   return JSON.stringify(parsedBody ?? {})
 }
+
+/**
+ * The registered webhook id for an environment. `settings` is the stored
+ * settings `data`: the id registered by `ensureWebhookRegistration()` lives in
+ * `api_details.webhook_ids[env]`. A top-level `webhook_ids` / `webhook_id_*`
+ * is still honored, then the `PAYPAL_WEBHOOK_ID_*` env override.
+ */
+export function resolveWebhookId(
+  environment: string,
+  settings: Record<string, any> | null | undefined
+): string | undefined {
+  const ids = {
+    ...(settings?.webhook_ids || {}),
+    ...(settings?.api_details?.webhook_ids || {}),
+  } as Record<string, string | undefined>
+  if (environment === "live") {
+    return (
+      ids.live ||
+      (settings?.webhook_id_live as string) ||
+      process.env.PAYPAL_WEBHOOK_ID_LIVE ||
+      undefined
+    )
+  }
+  return (
+    ids.sandbox ||
+    (settings?.webhook_id_sandbox as string) ||
+    process.env.PAYPAL_WEBHOOK_ID_SANDBOX ||
+    undefined
+  )
+}
+
+/**
+ * Whether a `paypal-cert-url` header points at PayPal: an https URL whose
+ * host is `paypal.com` or a subdomain of it. PayPal serves certificates from
+ * several hosts (`api.paypal.com`, `api.sandbox.paypal.com`, `api-m.*`), so a
+ * fixed prefix list rejects genuine deliveries.
+ */
+export function isTrustedPayPalCertUrl(certUrl: string): boolean {
+  try {
+    const url = new URL(certUrl)
+    if (url.protocol !== "https:") return false
+    const host = url.hostname.toLowerCase()
+    return host === "paypal.com" || host.endsWith(".paypal.com")
+  } catch {
+    return false
+  }
+}
+
+/**
+ * PayPal's verify-webhook-signature API answers `SUCCESS` or `FAILURE`.
+ */
+export function isWebhookVerificationSuccess(status: unknown): boolean {
+  return String(status || "").toUpperCase() === "SUCCESS"
+}

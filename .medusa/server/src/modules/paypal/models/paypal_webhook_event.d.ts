@@ -1,3 +1,10 @@
+/**
+ * Durable record of every verified webhook delivery. `event_id` and
+ * `transmission_id` drive deduplication; `status` / `attempt_count` /
+ * `next_retry_at` drive the async subscriber and the retry cron
+ * (`pending` → `processing` → `processed` | `failed` | `dead_letter` |
+ * `ignored`).
+ */
 declare const PayPalWebhookEvent: import("@medusajs/framework/utils").DmlEntity<import("@medusajs/framework/utils").DMLEntitySchemaBuilder<{
     id: import("@medusajs/framework/utils").PrimaryKeyModifier<string, import("@medusajs/framework/utils").IdProperty>;
     event_id: import("@medusajs/framework/utils").TextProperty;

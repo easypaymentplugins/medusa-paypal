@@ -52,15 +52,6 @@ function resolveAmount(resource: any): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined
 }
 
-function resolveCurrencyCode(resource: any): string | undefined {
-  const amount =
-    resource?.amount ||
-    resource?.purchase_units?.[0]?.amount ||
-    resource?.purchase_units?.[0]?.payments?.captures?.[0]?.amount ||
-    resource?.purchase_units?.[0]?.payments?.authorizations?.[0]?.amount
-  return amount?.currency_code || undefined
-}
-
 function resolveEventType(payload: ProviderWebhookPayload["payload"]) {
   const raw = payload as { event_type?: string; eventType?: string }
   return raw?.event_type || raw?.eventType

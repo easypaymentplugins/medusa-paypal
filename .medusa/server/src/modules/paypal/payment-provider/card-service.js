@@ -8,36 +8,41 @@ const partner_1 = require("../utils/partner");
 const paypal_fetch_1 = require("../utils/paypal-fetch");
 const status_utils_1 = require("./status-utils");
 const base_provider_1 = require("./base-provider");
+/**
+ * PayPal Advanced (hosted) Card Fields payment provider —
+ * `pp_paypal_card_paypal_card`.
+ *
+ * Shares the order-based flow of the wallet provider but adds admin-configured
+ * card-brand restrictions and 3-D Secure handling. Card orders are created
+ * with a `payment_source.card` verification method (see create-order).
+ */
 class PayPalAdvancedCardProvider extends base_provider_1.PayPalProviderBase {
     static identifier = "paypal_card";
     sessionPrefix = "pp_card";
     idempotencyPrefix = "pp-card";
     async initiatePayment(input) {
-        const currencyOverride = await this.resolveCurrencyOverride();
-        const currencyCode = (0, currencies_1.normalizeCurrencyCode)(input.currency_code || currencyOverride || "EUR");
+        const currencyConfig = await this.resolveCurrencyConfig();
+        const currencyCode = (0, currencies_1.normalizeCurrencyCode)(input.currency_code || currencyConfig.fallback);
         (0, currencies_1.assertPayPalCurrencySupported)({
             currencyCode,
-            paypalCurrencyOverride: currencyOverride,
+            paypalCurrencyOverride: currencyConfig.override,
         });
         return {
             id: this.generateSessionId(),
-            data: {
-                ...(input.data || {}),
-                amount: input.amount,
-                currency_code: currencyCode,
-            },
+            data: this.buildInitialSessionData(input, currencyCode),
         };
     }
     async updatePayment(input) {
-        const currencyOverride = await this.resolveCurrencyOverride();
-        const currencyCode = (0, currencies_1.normalizeCurrencyCode)(input.currency_code || currencyOverride || "EUR");
+        const currencyConfig = await this.resolveCurrencyConfig();
+        const currencyCode = (0, currencies_1.normalizeCurrencyCode)(input.currency_code || currencyConfig.fallback);
         (0, currencies_1.assertPayPalCurrencySupported)({
             currencyCode,
-            paypalCurrencyOverride: currencyOverride,
+            paypalCurrencyOverride: currencyConfig.override,
         });
         // Preserve the provider_id passthrough exactly like the wallet provider —
         // dropping it here would make the two providers' session data diverge.
-        const providerId = input.data?.provider_id;
+        const providerId = input.data
+            ?.provider_id;
         return {
             data: {
                 ...(input.data || {}),
@@ -48,31 +53,13 @@ class PayPalAdvancedCardProvider extends base_provider_1.PayPalProviderBase {
             },
         };
     }
-    async authorizePayment(_input) {
-        const { data } = await this.normalizePaymentData(_input);
-        const requestId = this.getIdempotencyKey(_input, "authorize");
-        const { advancedCardSettings } = await this.resolveSettings();
-        const disabledCards = Array.isArray(advancedCardSettings.disabledCards)
-            ? advancedCardSettings.disabledCards.map((card) => String(card).toLowerCase())
-            : [];
-        const cardBrand = String(data.card_brand || data.cardBrand || data?.paypal?.card_brand || "").toLowerCase();
-        if (cardBrand && disabledCards.includes(cardBrand)) {
-            throw new Error(`Card brand ${cardBrand} is disabled by admin settings.`);
-        }
+    async authorizePayment(input) {
+        const { data } = await this.normalizePaymentData(input);
+        const requestId = this.getIdempotencyKey(input, "authorize");
         const existingPayPal = (data.paypal || {});
-        // Session already carries a settled capture: trust it without a network
-        // round-trip, but only when the stored capture is actually COMPLETED — a
-        // PENDING/DECLINED capture must never be booked as captured money.
-        const storedCaptureStatus = (0, status_utils_1.extractCaptureStatus)(existingPayPal.capture);
-        if (storedCaptureStatus === "COMPLETED") {
-            return {
-                status: "captured",
-                data: {
-                    ...(_input.data || {}),
-                    captured_at: data.captured_at || new Date().toISOString(),
-                },
-            };
-        }
+        // Never decide from stored session state alone: the outcome always comes
+        // from the live PayPal order, checked against this session's cart, amount
+        // and currency.
         const orderId = String(existingPayPal.order_id || data.order_id || "");
         if (!orderId) {
             // Nothing to authorize: a PayPal order only exists after the buyer
@@ -87,38 +74,32 @@ class PayPalAdvancedCardProvider extends base_provider_1.PayPalProviderBase {
             });
             throw new utils_1.MedusaError(utils_1.MedusaError.Types.NOT_ALLOWED, "No PayPal order was found for this payment session. The buyer must submit and approve their card payment before the cart can be completed.");
         }
-        let order = null;
+        let order;
         try {
             order = (await this.getOrderDetails(orderId));
         }
         catch (e) {
             console.warn("[PayPal] card authorizePayment: order lookup failed:", e?.message);
-            // Fall back to the session's own record on a transient lookup failure so
-            // checkout isn't blocked when a real authorization/capture exists.
-            if (data.captured_at) {
-                return {
-                    status: "captured",
-                    data: { ...(_input.data || {}), captured_at: data.captured_at },
-                };
-            }
-            if (existingPayPal.capture_id ||
-                existingPayPal.authorization_id ||
-                data.authorized_at) {
-                return {
-                    status: "authorized",
-                    data: {
-                        ...(_input.data || {}),
-                        authorized_at: data.authorized_at || new Date().toISOString(),
-                    },
-                };
-            }
-            throw e;
+            // Fail closed: a transient lookup error only means the buyer retries.
+            throw new utils_1.MedusaError(utils_1.MedusaError.Types.UNEXPECTED_STATE, "Could not verify the PayPal payment right now. Please try again.");
         }
         if (!order) {
             throw new Error("Unable to resolve PayPal order details for authorization.");
         }
+        await this.assertOrderMatchesSession(order, input);
         const capture = order?.purchase_units?.[0]?.payments?.captures?.[0];
         const authorization = order?.purchase_units?.[0]?.payments?.authorizations?.[0];
+        // Card-brand restriction, read from the card on the PayPal order (the
+        // session's data is not a trustworthy source for it). Not applied once
+        // money was taken: refusing then would strand a capture with no order.
+        const { advancedCardSettings } = await this.resolveSettings();
+        const disabledCards = Array.isArray(advancedCardSettings.disabledCards)
+            ? advancedCardSettings.disabledCards.map((card) => String(card).toLowerCase())
+            : [];
+        const cardBrand = String(order?.payment_source?.card?.brand || "").toLowerCase();
+        if (cardBrand && disabledCards.includes(cardBrand) && !capture?.id) {
+            throw new utils_1.MedusaError(utils_1.MedusaError.Types.NOT_ALLOWED, `Card brand ${cardBrand} is disabled by admin settings.`);
+        }
         // Derive the status from what actually happened at PayPal, never from the
         // mere presence of a capture/authorization or from the configured
         // paymentAction: a PENDING (eCheck) capture is not settled money and a
@@ -200,7 +181,7 @@ class PayPalAdvancedCardProvider extends base_provider_1.PayPalProviderBase {
             if (orderIntent === "AUTHORIZE") {
                 // Approved AUTHORIZE-intent order with no authorization yet: create it.
                 const { accessToken, base } = await this.getPayPalAccessToken();
-                const authorizeResp = await (0, paypal_fetch_1.paypalFetch)(`${base}/v2/checkout/orders/${encodeURIComponent(orderId)}/authorize`, {
+                const authorizeResp = await (0, paypal_fetch_1.paypalFetchWithRetry)(`${base}/v2/checkout/orders/${encodeURIComponent(orderId)}/authorize`, {
                     method: "POST",
                     headers: {
                         Authorization: `Bearer ${accessToken}`,
@@ -259,185 +240,8 @@ class PayPalAdvancedCardProvider extends base_provider_1.PayPalProviderBase {
         });
         throw new utils_1.MedusaError(utils_1.MedusaError.Types.NOT_ALLOWED, `PayPal order ${orderId} has not been approved by the buyer (status ${orderStatus || "UNKNOWN"}). The payment cannot be authorized.`);
     }
-    async capturePayment(_input) {
-        const data = (_input.data || {});
-        const paypalData = (data.paypal || {});
-        const orderId = String(paypalData.order_id || data.order_id || "");
-        let authorizationId = String(paypalData.authorization_id || data.authorization_id || "");
-        if (!orderId) {
-            throw new Error("PayPal order_id is required to capture payment");
-        }
-        if (paypalData.capture_id || paypalData.capture) {
-            return {
-                data: {
-                    ...(data || {}),
-                    paypal: {
-                        ...paypalData,
-                        capture_id: paypalData.capture_id,
-                        capture: paypalData.capture,
-                    },
-                    captured_at: new Date().toISOString(),
-                },
-            };
-        }
-        const { amount: sessionAmount, currencyCode } = await this.normalizePaymentData(_input);
-        // The requested (possibly partial) capture amount lives on the Medusa
-        // capture row, not in the provider input — resolve it so partial captures
-        // don't charge the full session total.
-        const amount = await this.resolveRequestedCaptureAmount(_input, sessionAmount);
-        // Include the amount in the idempotency suffix: PayPal deduplicates by
-        // PayPal-Request-Id, so two sequential partial captures of the same order
-        // that share an upstream idempotency_key would otherwise collide and the
-        // second capture would silently return the first one's result.
-        const requestId = this.getIdempotencyKey(_input, `capture-${orderId}-${amount}`);
-        let debugId = null;
-        try {
-            const { accessToken, base } = await this.getPayPalAccessToken();
-            const order = await this.getOrderDetails(orderId).catch(() => null);
-            const existingCapture = order?.purchase_units?.[0]?.payments?.captures?.[0];
-            if (existingCapture?.id && (0, status_utils_1.isCaptureCompleted)(existingCapture)) {
-                return {
-                    data: {
-                        ...(data || {}),
-                        paypal: {
-                            ...paypalData,
-                            capture_id: existingCapture.id,
-                            capture: existingCapture,
-                        },
-                        captured_at: new Date().toISOString(),
-                    },
-                };
-            }
-            const resolvedIntent = String(order?.intent || paypalData.order?.intent || data.intent || "").toUpperCase();
-            if (!authorizationId && resolvedIntent === "AUTHORIZE") {
-                const authorizeResp = await (0, paypal_fetch_1.paypalFetch)(`${base}/v2/checkout/orders/${encodeURIComponent(orderId)}/authorize`, {
-                    method: "POST",
-                    headers: {
-                        Authorization: `Bearer ${accessToken}`,
-                        "Content-Type": "application/json",
-                        "PayPal-Request-Id": `${requestId}-auth`,
-                        "PayPal-Partner-Attribution-Id": partner_1.PAYPAL_PARTNER_ATTRIBUTION_ID,
-                    },
-                });
-                const authorizeText = await authorizeResp.text();
-                debugId = authorizeResp.headers.get("paypal-debug-id");
-                if (!authorizeResp.ok) {
-                    throw new Error(`PayPal authorize order error (${authorizeResp.status}): ${authorizeText}${debugId ? ` debug_id=${debugId}` : ""}`);
-                }
-                const authorization = JSON.parse(authorizeText);
-                authorizationId =
-                    authorization?.purchase_units?.[0]?.payments?.authorizations?.[0]?.id;
-            }
-            const isFinalCapture = paypalData.is_final_capture ??
-                data.is_final_capture ??
-                data.final_capture ??
-                undefined;
-            const captureValue = amount > 0
-                ? (0, amounts_1.formatAmountForPayPal)(amount, currencyCode || "EUR")
-                : null;
-            // `amount` and `is_final_capture` are only honored on the authorizations
-            // capture endpoint. The orders capture endpoint always captures the FULL
-            // order and silently ignores an `amount` body — so a partial amount there
-            // would over-capture while we record the smaller requested value. Route
-            // partial captures through the authorization, and fail closed if a partial
-            // capture is attempted against a capture-intent order.
-            let capturePayload;
-            let captureUrl;
-            if (authorizationId) {
-                captureUrl = `${base}/v2/payments/authorizations/${encodeURIComponent(authorizationId)}/capture`;
-                capturePayload = {
-                    ...(captureValue
-                        ? { amount: { currency_code: currencyCode || "EUR", value: captureValue } }
-                        : {}),
-                    ...(typeof isFinalCapture === "boolean" ? { is_final_capture: isFinalCapture } : {}),
-                };
-            }
-            else {
-                captureUrl = `${base}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`;
-                capturePayload = {};
-                const orderTotal = order?.purchase_units?.[0]?.amount?.value;
-                if (captureValue && orderTotal && captureValue !== String(orderTotal)) {
-                    throw new Error(`PayPal partial capture (${captureValue} ${currencyCode || "EUR"}) is not supported for ` +
-                        `capture-intent orders (order total ${orderTotal}). Create the order with intent ` +
-                        `AUTHORIZE to capture a partial amount.`);
-                }
-            }
-            // Retry transient 5xx/429/timeout: the PayPal-Request-Id makes the capture
-            // idempotent, so a retry after a network blip re-uses the same capture
-            // instead of double-charging.
-            const ppResp = await (0, paypal_fetch_1.paypalFetchWithRetry)(captureUrl, {
-                method: "POST",
-                headers: {
-                    Authorization: `Bearer ${accessToken}`,
-                    "Content-Type": "application/json",
-                    "PayPal-Request-Id": requestId,
-                    "PayPal-Partner-Attribution-Id": partner_1.PAYPAL_PARTNER_ATTRIBUTION_ID,
-                },
-                body: JSON.stringify(capturePayload),
-            });
-            const ppText = await ppResp.text();
-            debugId = ppResp.headers.get("paypal-debug-id");
-            if (!ppResp.ok) {
-                throw new Error(`PayPal capture error (${ppResp.status}): ${ppText}${debugId ? ` debug_id=${debugId}` : ""}`);
-            }
-            const capture = JSON.parse(ppText);
-            // A 2xx response does NOT mean the funds were captured. PayPal returns 201
-            // for captures that are PENDING (pending review / eCheck), DECLINED, or
-            // FAILED. Recording any of these as "captured" books money that never
-            // settled, so only a COMPLETED capture is treated as success.
-            const captureStatus = (0, status_utils_1.extractCaptureStatus)(capture);
-            if (captureStatus !== "COMPLETED") {
-                throw new Error(`PayPal capture did not complete (status=${captureStatus || "UNKNOWN"}). ` +
-                    `The payment was not captured.${debugId ? ` debug_id=${debugId}` : ""}`);
-            }
-            const captureId = capture?.id || capture?.purchase_units?.[0]?.payments?.captures?.[0]?.id;
-            const existingCaptures = Array.isArray(paypalData.captures) ? paypalData.captures : [];
-            const captureEntry = {
-                id: captureId,
-                status: capture?.status,
-                amount: capture?.amount,
-                raw: capture,
-            };
-            await this.recordSuccess("capture_success");
-            await this.recordPaymentEvent("capture", {
-                order_id: orderId,
-                capture_id: captureId,
-                authorization_id: authorizationId || undefined,
-                amount,
-                currency_code: currencyCode,
-                request_id: requestId,
-            });
-            return {
-                data: {
-                    ...(data || {}),
-                    paypal: {
-                        ...paypalData,
-                        order_id: orderId,
-                        capture_id: captureId,
-                        capture,
-                        authorization_id: authorizationId || paypalData.authorization_id,
-                        captures: [...existingCaptures, captureEntry],
-                    },
-                    captured_at: new Date().toISOString(),
-                },
-            };
-        }
-        catch (error) {
-            await this.recordFailure("capture_failed", {
-                order_id: orderId,
-                request_id: requestId,
-                debug_id: debugId,
-                message: error?.message,
-            });
-            // Surface the real reason: Medusa masks non-MedusaErrors as a generic
-            // "unknown error" in production, hiding the PayPal failure.
-            throw error instanceof utils_1.MedusaError
-                ? error
-                : new utils_1.MedusaError(utils_1.MedusaError.Types.INVALID_DATA, error?.message || "PayPal capture failed.");
-        }
-    }
-    async cancelPayment(_input) {
-        const data = (_input.data || {});
+    async cancelPayment(input) {
+        const data = (input.data || {});
         const paypalData = (data.paypal || {});
         const orderId = String(paypalData.order_id || data.order_id || "");
         const captureId = String(paypalData.capture_id || data.capture_id || "");
@@ -449,8 +253,8 @@ class PayPalAdvancedCardProvider extends base_provider_1.PayPalProviderBase {
                 storedAuthorizationId;
             if (intent === "AUTHORIZE" && authorizationId) {
                 const { accessToken, base } = await this.getPayPalAccessToken();
-                const requestId = this.getIdempotencyKey(_input, `void-${authorizationId}`);
-                const resp = await (0, paypal_fetch_1.paypalFetch)(`${base}/v2/payments/authorizations/${encodeURIComponent(authorizationId)}/void`, {
+                const requestId = this.getIdempotencyKey(input, `void-${authorizationId}`);
+                const resp = await (0, paypal_fetch_1.paypalFetchWithRetry)(`${base}/v2/payments/authorizations/${encodeURIComponent(authorizationId)}/void`, {
                     method: "POST",
                     headers: {
                         Authorization: `Bearer ${accessToken}`,
@@ -472,8 +276,8 @@ class PayPalAdvancedCardProvider extends base_provider_1.PayPalProviderBase {
             }
             else if (captureId) {
                 const { accessToken, base } = await this.getPayPalAccessToken();
-                const requestId = this.getIdempotencyKey(_input, `cancel-refund-${captureId}`);
-                const resp = await (0, paypal_fetch_1.paypalFetch)(`${base}/v2/payments/captures/${encodeURIComponent(captureId)}/refund`, {
+                const requestId = this.getIdempotencyKey(input, `cancel-refund-${captureId}`);
+                const resp = await (0, paypal_fetch_1.paypalFetchWithRetry)(`${base}/v2/payments/captures/${encodeURIComponent(captureId)}/refund`, {
                     method: "POST",
                     headers: {
                         Authorization: `Bearer ${accessToken}`,
@@ -497,7 +301,9 @@ class PayPalAdvancedCardProvider extends base_provider_1.PayPalProviderBase {
                 if ((0, status_utils_1.isRefundFailureStatus)(cancelRefundStatus)) {
                     throw new Error(`PayPal cancel-refund did not succeed (status=${cancelRefundStatus}). The payment was not canceled.`);
                 }
-                const existingRefunds = Array.isArray(paypalData.refunds) ? paypalData.refunds : [];
+                const existingRefunds = Array.isArray(paypalData.refunds)
+                    ? paypalData.refunds
+                    : [];
                 const refundEntry = {
                     id: refund?.id,
                     status: refund?.status,
@@ -543,32 +349,38 @@ class PayPalAdvancedCardProvider extends base_provider_1.PayPalProviderBase {
             throw error;
         }
     }
-    async refundPayment(_input) {
-        const data = (_input.data || {});
+    async refundPayment(input) {
+        const data = (input.data || {});
         const paypalData = (data.paypal || {});
         const captureId = String(paypalData.capture_id || data.capture_id || "");
         if (!captureId) {
             throw new utils_1.MedusaError(utils_1.MedusaError.Types.INVALID_DATA, "PayPal capture_id is required to refund payment. No capture found in session data.");
         }
+        const refundReason = String(paypalData.refund_reason || data.refund_reason || data.reason || "").trim();
         // Use the refund amount Medusa passes (top-level input), not the session
         // amount in `data` — otherwise a partial refund would refund the full order.
-        // Medusa passes it as a BigNumberInput, so coerce it to a number; a naive
-        // Number() of the object form yields NaN and silently refunds the full
-        // capture.
-        const amount = (0, amounts_1.toAmountNumber)(_input.amount);
-        const requestId = this.getIdempotencyKey(_input, `refund-${captureId}-${amount}`);
-        const currencyOverride = await this.resolveCurrencyOverride();
-        const currencyCode = (0, currencies_1.normalizeCurrencyCode)(data.currency_code || currencyOverride || "EUR");
+        // resolveRefundAmount coerces the BigNumberInput and validates it: a
+        // missing/zero/NaN amount throws instead of falling through to an empty
+        // PayPal payload, which would refund the FULL capture.
+        const amount = this.resolveRefundAmount(input);
+        const requestId = this.getIdempotencyKey(input, `refund-${captureId}-${amount}`);
+        const currencyConfig = await this.resolveCurrencyConfig();
+        const currencyCode = (0, currencies_1.normalizeCurrencyCode)(data.currency_code || currencyConfig.fallback);
         try {
             const { accessToken, base } = await this.getPayPalAccessToken();
-            const refundPayload = amount > 0
-                ? {
-                    amount: {
-                        currency_code: currencyCode,
-                        value: (0, amounts_1.formatAmountForPayPal)(amount, currencyCode),
-                    },
-                }
-                : {};
+            // Always send an explicit amount — an empty body means "refund
+            // everything remaining" to PayPal and must never be reachable.
+            const refundPayload = {
+                amount: {
+                    currency_code: currencyCode,
+                    value: (0, amounts_1.formatAmountForPayPal)(amount, currencyCode),
+                },
+            };
+            if (refundReason) {
+                // PayPal rejects a note_to_payer longer than 255 characters with a 422
+                // (which would otherwise fail the whole refund); truncate defensively.
+                refundPayload.note_to_payer = refundReason.slice(0, 255);
+            }
             // Retry transient 5xx/429/timeout: the PayPal-Request-Id (which includes
             // the refund amount) makes the refund idempotent, so a retry after a
             // network blip re-uses the same refund instead of double-refunding.
@@ -577,6 +389,9 @@ class PayPalAdvancedCardProvider extends base_provider_1.PayPalProviderBase {
                 headers: {
                     Authorization: `Bearer ${accessToken}`,
                     "Content-Type": "application/json",
+                    // Full refund resource (amount, status, …) instead of the
+                    // id/status/links stub, so the stored refund entry is usable.
+                    Prefer: "return=representation",
                     "PayPal-Request-Id": requestId,
                     "PayPal-Partner-Attribution-Id": partner_1.PAYPAL_PARTNER_ATTRIBUTION_ID,
                 },
@@ -598,11 +413,14 @@ class PayPalAdvancedCardProvider extends base_provider_1.PayPalProviderBase {
                 throw new utils_1.MedusaError(utils_1.MedusaError.Types.UNEXPECTED_STATE, `PayPal refund did not succeed (status=${refundStatus}). The refund was not issued.` +
                     (refundDebugId ? ` debug_id=${refundDebugId}` : ""));
             }
-            const existingRefunds = Array.isArray(paypalData.refunds) ? paypalData.refunds : [];
+            const existingRefunds = Array.isArray(paypalData.refunds)
+                ? paypalData.refunds
+                : [];
             const refundEntry = {
                 id: refund?.id,
                 status: refund?.status,
                 amount: refund?.amount,
+                reason: refundReason || refund?.note_to_payer,
                 raw: refund,
             };
             await this.recordSuccess("refund_success");
@@ -612,6 +430,7 @@ class PayPalAdvancedCardProvider extends base_provider_1.PayPalProviderBase {
                 amount,
                 currency_code: currencyCode,
                 request_id: requestId,
+                reason: refundReason,
             });
             return {
                 data: {
@@ -620,6 +439,7 @@ class PayPalAdvancedCardProvider extends base_provider_1.PayPalProviderBase {
                         ...paypalData,
                         refund_id: refund?.id,
                         refund_status: refund?.status,
+                        refund_reason: refundReason || refund?.note_to_payer,
                         refunds: [...existingRefunds, refundEntry],
                         refund,
                     },
@@ -640,8 +460,8 @@ class PayPalAdvancedCardProvider extends base_provider_1.PayPalProviderBase {
                 : new utils_1.MedusaError(utils_1.MedusaError.Types.UNEXPECTED_STATE, error?.message || "PayPal refund failed.");
         }
     }
-    async retrievePayment(_input) {
-        const data = (_input.data || {});
+    async retrievePayment(input) {
+        const data = (input.data || {});
         const paypalData = (data.paypal || {});
         const orderId = String(paypalData.order_id || data.order_id || "");
         if (!orderId) {
@@ -662,8 +482,8 @@ class PayPalAdvancedCardProvider extends base_provider_1.PayPalProviderBase {
             },
         };
     }
-    async getPaymentStatus(_input) {
-        const data = (_input.data || {});
+    async getPaymentStatus(input) {
+        const data = (input.data || {});
         const paypalData = (data.paypal || {});
         const orderId = String(paypalData.order_id || data.order_id || "");
         if (!orderId) {

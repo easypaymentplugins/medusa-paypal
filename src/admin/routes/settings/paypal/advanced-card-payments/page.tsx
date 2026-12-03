@@ -3,6 +3,7 @@ import PayPalTabs from "../_components/Tabs"
 import SectionCard from "../_components/SectionCard"
 import FieldRow from "../_components/FieldRow"
 import Toast, { ToastState } from "../_components/Toast"
+import MerchantStatusNotices from "../_components/MerchantStatusNotices"
 import { adminFetch } from "../_utils/adminFetch"
 
 type ThreeDSContingency = "sli" | "when_required" | "always"
@@ -19,20 +20,45 @@ const DEFAULT_FORM: AdvancedCardPaymentsForm = {
   threeDS: "when_required",
 }
 
+/** Overlay saved values on the defaults, ignoring `undefined` entries. */
 function mergeWithDefaults(saved?: Partial<AdvancedCardPaymentsForm> | null) {
   if (!saved) return { ...DEFAULT_FORM }
-  const entries = Object.entries(saved).filter(([, value]) => value !== undefined)
-  return { ...DEFAULT_FORM, ...(Object.fromEntries(entries) as Partial<AdvancedCardPaymentsForm>) }
+  const entries = Object.entries(saved).filter(
+    ([, value]) => value !== undefined
+  )
+  return {
+    ...DEFAULT_FORM,
+    ...(Object.fromEntries(entries) as Partial<AdvancedCardPaymentsForm>),
+  }
 }
 
-const THREE_DS_OPTIONS: { value: ThreeDSContingency; label: string; hint?: string }[] = [
-  { value: "when_required", label: "3D Secure when required", hint: "Triggers 3DS only when the card / issuer requires it." },
-  { value: "sli", label: "3D Secure (SCA) / liability shift (recommended)", hint: "Attempts to optimize for liability shift while remaining compliant." },
-  { value: "always", label: "Always request 3D Secure", hint: "Forces 3DS challenge whenever possible (may reduce conversion)." },
+const THREE_DS_OPTIONS: {
+  value: ThreeDSContingency
+  label: string
+  hint?: string
+}[] = [
+  {
+    value: "when_required",
+    label: "3D Secure when required",
+    hint: "Triggers 3DS only when the card / issuer requires it.",
+  },
+  {
+    value: "sli",
+    label: "3D Secure (SCA) / liability shift (recommended)",
+    hint: "Attempts to optimize for liability shift while remaining compliant.",
+  },
+  {
+    value: "always",
+    label: "Always request 3D Secure",
+    hint: "Forces 3DS challenge whenever possible (may reduce conversion).",
+  },
 ]
 
+/** Settings → PayPal → Advanced Card Payments (hosted card fields + 3-D Secure). */
 export default function AdvancedCardPaymentsTab() {
-  const [form, setForm] = useState<AdvancedCardPaymentsForm>(() => ({ ...DEFAULT_FORM }))
+  const [form, setForm] = useState<AdvancedCardPaymentsForm>(() => ({
+    ...DEFAULT_FORM,
+  }))
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [toast, setToast] = useState<ToastState>(null)
@@ -49,8 +75,10 @@ export default function AdvancedCardPaymentsTab() {
         const json = await adminFetch<any>("/admin/paypal/settings")
         const payload = json?.data ?? json
         const saved = payload?.advanced_card_payments
-        if (saved && typeof saved === "object") setForm(mergeWithDefaults(saved))
+        if (saved && typeof saved === "object")
+          setForm(mergeWithDefaults(saved))
       } catch {
+        // Keep the defaults if settings can't be loaded; saving still works.
       } finally {
         setLoading(false)
       }
@@ -62,14 +90,20 @@ export default function AdvancedCardPaymentsTab() {
       setSaving(true)
       const json = await adminFetch<any>("/admin/paypal/settings", {
         method: "POST",
-        body: { advanced_card_payments: form as unknown as Record<string, unknown> },
+        body: {
+          advanced_card_payments: form as unknown as Record<string, unknown>,
+        },
       })
       const payload = json?.data ?? json
       const saved = payload?.advanced_card_payments
       if (saved && typeof saved === "object") setForm(mergeWithDefaults(saved))
       setToast({ kind: "success", message: "Settings saved" })
     } catch (e: unknown) {
-      setToast({ kind: "error", message: (e instanceof Error ? e.message : "") || "Failed to save settings." })
+      setToast({
+        kind: "error",
+        message:
+          (e instanceof Error ? e.message : "") || "Failed to save settings.",
+      })
     } finally {
       setSaving(false)
     }
@@ -79,40 +113,93 @@ export default function AdvancedCardPaymentsTab() {
     <div className="p-6">
       <div className="flex flex-col gap-6">
         <div className="flex items-start justify-between gap-4">
-          <div><h1 className="text-xl font-semibold text-ui-fg-base">PayPal Gateway By Easy Payment</h1></div>
+          <div>
+            <h1 className="text-xl font-semibold text-ui-fg-base">
+              PayPal Gateway By Easy Payment
+            </h1>
+          </div>
         </div>
         <PayPalTabs />
         <Toast toast={toast} onClose={dismissToast} />
+        <MerchantStatusNotices only={["card_payments_not_enabled"]} />
         <SectionCard
           title="Advanced Card Payments"
           description="Control card checkout settings and 3D Secure behavior."
-          right={(
+          right={
             <div className="flex items-center gap-3">
-              <button type="button" onClick={onSave} disabled={saving || loading} className="transition-fg relative inline-flex w-fit items-center justify-center overflow-hidden rounded-md outline-none shadow-buttons-neutral text-ui-fg-base bg-ui-button-neutral after:transition-fg after:absolute after:inset-0 after:content-[''] after:button-neutral-gradient hover:bg-ui-button-neutral-hover hover:after:button-neutral-hover-gradient active:bg-ui-button-neutral-pressed active:after:button-neutral-pressed-gradient focus-visible:shadow-buttons-neutral-focus disabled:bg-ui-bg-disabled disabled:border-ui-border-base disabled:text-ui-fg-disabled disabled:shadow-buttons-neutral disabled:after:hidden txt-compact-small-plus px-3 py-1.5">
+              <button
+                type="button"
+                onClick={onSave}
+                disabled={saving || loading}
+                className="transition-fg relative inline-flex w-fit items-center justify-center overflow-hidden rounded-md outline-none shadow-buttons-neutral text-ui-fg-base bg-ui-button-neutral after:transition-fg after:absolute after:inset-0 after:content-[''] after:button-neutral-gradient hover:bg-ui-button-neutral-hover hover:after:button-neutral-hover-gradient active:bg-ui-button-neutral-pressed active:after:button-neutral-pressed-gradient focus-visible:shadow-buttons-neutral-focus disabled:bg-ui-bg-disabled disabled:border-ui-border-base disabled:text-ui-fg-disabled disabled:shadow-buttons-neutral disabled:after:hidden txt-compact-small-plus px-3 py-1.5"
+              >
                 {saving ? "Saving..." : "Save settings"}
               </button>
-              {loading ? <span className="text-sm text-ui-fg-subtle">Loading…</span> : null}
+              {loading ? (
+                <span className="text-sm text-ui-fg-subtle">Loading…</span>
+              ) : null}
             </div>
-          )}
+          }
         >
           <div className="divide-y divide-ui-border-base">
             <FieldRow label="Enable/Disable">
               <label className="inline-flex items-center gap-2">
-                <input type="checkbox" checked={form.enabled} onChange={(e) => setForm((p) => ({ ...p, enabled: e.target.checked }))} className="h-4 w-4 rounded border-ui-border-base" />
-                <span className="text-sm text-ui-fg-base">Enable Advanced Credit/Debit Card</span>
+                <input
+                  type="checkbox"
+                  checked={form.enabled}
+                  onChange={(e) =>
+                    setForm((p) => ({ ...p, enabled: e.target.checked }))
+                  }
+                  className="h-4 w-4 rounded border-ui-border-base"
+                />
+                <span className="text-sm text-ui-fg-base">
+                  Enable Advanced Credit/Debit Card
+                </span>
               </label>
             </FieldRow>
             <FieldRow label="Title" htmlFor="acp-title">
-              <input id="acp-title" value={form.title} onChange={(e) => setForm((p) => ({ ...p, title: e.target.value }))} className="w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive" placeholder="Credit or Debit Card" />
+              <input
+                id="acp-title"
+                value={form.title}
+                onChange={(e) =>
+                  setForm((p) => ({ ...p, title: e.target.value }))
+                }
+                className="w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive"
+                placeholder="Credit or Debit Card"
+              />
             </FieldRow>
-            <FieldRow label="Contingency for 3D Secure" hint="Choose when 3D Secure should be triggered during card payments." htmlFor="acp-threeds">
+            <FieldRow
+              label="Contingency for 3D Secure"
+              hint="Choose when 3D Secure should be triggered during card payments."
+              htmlFor="acp-threeds"
+            >
               <div className="flex flex-col gap-2">
-                <select id="acp-threeds" value={form.threeDS} onChange={(e) => setForm((p) => ({ ...p, threeDS: e.target.value as ThreeDSContingency }))} className="w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive">
-                  {THREE_DS_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+                <select
+                  id="acp-threeds"
+                  value={form.threeDS}
+                  onChange={(e) =>
+                    setForm((p) => ({
+                      ...p,
+                      threeDS: e.target.value as ThreeDSContingency,
+                    }))
+                  }
+                  className="w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive"
+                >
+                  {THREE_DS_OPTIONS.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
                 </select>
-                {THREE_DS_OPTIONS.find((o) => o.value === form.threeDS)?.hint
-                  ? <div className="text-xs text-ui-fg-subtle">{THREE_DS_OPTIONS.find((o) => o.value === form.threeDS)?.hint}</div>
-                  : null}
+                {THREE_DS_OPTIONS.find((o) => o.value === form.threeDS)
+                  ?.hint ? (
+                  <div className="text-xs text-ui-fg-subtle">
+                    {
+                      THREE_DS_OPTIONS.find((o) => o.value === form.threeDS)
+                        ?.hint
+                    }
+                  </div>
+                ) : null}
               </div>
             </FieldRow>
           </div>

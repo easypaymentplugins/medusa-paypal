@@ -13,7 +13,16 @@ type Body = {
   environment?: "sandbox" | "live"
 }
 
-export async function POST(req: AuthenticatedMedusaRequest, res: MedusaResponse) {
+/**
+ * POST /admin/paypal/onboarding-link — mint a partner onboarding URL.
+ *
+ * The seller email is taken from the authenticated admin user when possible so
+ * PayPal pre-fills it; `body.email` is only a fallback.
+ */
+export async function POST(
+  req: AuthenticatedMedusaRequest,
+  res: MedusaResponse
+) {
   try {
     const paypal = req.scope.resolve<PayPalModuleService>("paypal_onboarding")
     const body = (req.body || {}) as Body
@@ -38,7 +47,9 @@ export async function POST(req: AuthenticatedMedusaRequest, res: MedusaResponse)
       console.warn("[paypal_onboarding] No actor_id in auth_context")
     }
 
-    const email = authEmail || (body.email && body.email.includes("@") ? body.email : undefined)
+    const email =
+      authEmail ||
+      (body.email && body.email.includes("@") ? body.email : undefined)
     if (!email) {
       return res.status(400).json({
         message:
@@ -62,14 +73,18 @@ export async function POST(req: AuthenticatedMedusaRequest, res: MedusaResponse)
       return_url: link.return_url,
     })
   } catch (e: any) {
-    console.error("[paypal_onboarding] onboarding-link error:", e?.message || e, e?.stack)
+    console.error(
+      "[paypal_onboarding] onboarding-link error:",
+      e?.message || e,
+      e?.stack
+    )
     return res.status(500).json({
       message: "Failed to generate PayPal onboarding link",
     })
   }
 }
 
-export async function GET(req: MedusaRequest, res: MedusaResponse) {
+export async function GET(_req: MedusaRequest, res: MedusaResponse) {
   return res.status(405).json({
     message: "Use POST /admin/paypal/onboarding-link",
   })

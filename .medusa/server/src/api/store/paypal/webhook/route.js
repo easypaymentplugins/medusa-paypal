@@ -6,10 +6,12 @@ const paypal_fetch_1 = require("../../../../modules/paypal/utils/paypal-fetch");
 const webhook_processor_1 = require("../../../../modules/paypal/webhook-processor");
 const paypal_webhook_process_1 = require("../../../../subscribers/paypal-webhook-process");
 const webhook_verify_1 = require("../../../../modules/paypal/utils/webhook-verify");
+/** Deliveries whose transmission time is older than this are rejected as replays. */
 const REPLAY_WINDOW_MINUTES = (() => {
     const v = Number(process.env.PAYPAL_WEBHOOK_REPLAY_WINDOW_MINUTES);
     return Number.isFinite(v) && v > 0 ? v : 60;
 })();
+/** Case-insensitive single-value header lookup. */
 function getHeader(headers, name) {
     const direct = headers[name];
     if (Array.isArray(direct))
@@ -23,12 +25,20 @@ function getHeader(headers, name) {
     const val = headers[key];
     return Array.isArray(val) ? val[0] : val;
 }
+/**
+ * Structural checks that run before any DB or PayPal call: required fields,
+ * a parseable `paypal-transmission-time`, and the replay window.
+ */
 function validateRequest(req) {
     const payload = (req.body || {});
     const eventId = String(payload?.id || payload?.event_id || "").trim();
     const eventType = String(payload?.event_type || payload?.eventType || "").trim();
     if (!eventId || !eventType) {
-        return { ok: false, status: 400, message: "Missing required fields: id and event_type" };
+        return {
+            ok: false,
+            status: 400,
+            message: "Missing required fields: id and event_type",
+        };
     }
     const transmissionTimeHeader = getHeader(req.headers, "paypal-transmission-time");
     if (!transmissionTimeHeader) {
@@ -62,20 +72,14 @@ function validateRequest(req) {
         transmissionTime: new Date(transmissionMs),
     };
 }
-function resolveWebhookId(environment, settings) {
-    const ids = (settings?.webhook_ids || {});
-    if (environment === "live") {
-        return (ids.live ||
-            settings?.webhook_id_live ||
-            process.env.PAYPAL_WEBHOOK_ID_LIVE);
-    }
-    return (ids.sandbox ||
-        settings?.webhook_id_sandbox ||
-        process.env.PAYPAL_WEBHOOK_ID_SANDBOX);
-}
+/**
+ * Verify the delivery with PayPal's `verify-webhook-signature` API. Throws
+ * unless PayPal answers `SUCCESS`; also rejects a `paypal-cert-url` that
+ * does not point at paypal.com before making the call.
+ */
 async function verifyWebhookSignature(paypal, environment, body, headers, rawBody) {
     const settings = await paypal.getSettings().catch(() => ({ data: {} }));
-    const webhookId = resolveWebhookId(environment, settings?.data || {});
+    const webhookId = (0, webhook_verify_1.resolveWebhookId)(environment, settings?.data || {});
     if (!webhookId) {
         throw new Error(`PayPal webhook ID not configured for environment "${environment}". Set PAYPAL_WEBHOOK_ID_${environment.toUpperCase()} or configure it in admin settings.`);
     }
@@ -92,10 +96,7 @@ async function verifyWebhookSignature(paypal, environment, body, headers, rawBod
         webhook_id: webhookId,
     };
     const certUrl = verifyFields.cert_url;
-    if (certUrl &&
-        !certUrl.startsWith("https://www.paypal.com/") &&
-        !certUrl.startsWith("https://api-m.paypal.com/") &&
-        !certUrl.startsWith("https://api-m.sandbox.paypal.com/")) {
+    if (certUrl && !(0, webhook_verify_1.isTrustedPayPalCertUrl)(certUrl)) {
         throw new Error("Invalid paypal-cert-url: must originate from paypal.com");
     }
     const missing = Object.entries(verifyFields)
@@ -122,11 +123,18 @@ async function verifyWebhookSignature(paypal, environment, body, headers, rawBod
         throw new Error(`PayPal signature verification API error (${resp.status}): ${JSON.stringify(json)}` +
             (debugId ? ` debug_id=${debugId}` : ""));
     }
-    if (json?.verification_status !== "VERIFIED") {
+    if (!(0, webhook_verify_1.isWebhookVerificationSuccess)(json?.verification_status)) {
         throw new Error(`PayPal webhook signature not verified. Status: ${json?.verification_status}` +
             (debugId ? ` debug_id=${debugId}` : ""));
     }
 }
+/**
+ * POST /store/paypal/webhook (also mounted at /hooks/paypal/webhook).
+ *
+ * Validate → dedupe by transmission id → verify signature → persist as
+ * "processing" → dedupe by event id → hand off to the async subscriber and
+ * acknowledge immediately. All heavy work happens off the request path.
+ */
 async function POST(req, res) {
     const paypal = req.scope.resolve("paypal_onboarding");
     const validation = validateRequest(req);
@@ -163,7 +171,7 @@ async function POST(req, res) {
             .json({ message: "Webhook signature verification failed" });
     }
     const eventVersion = (0, webhook_processor_1.normalizeEventVersion)(payload);
-    let recordId = null;
+    let recordId;
     try {
         const recordResult = await paypal.createWebhookEventRecord({
             event_id: eventId,
@@ -176,7 +184,10 @@ async function POST(req, res) {
             attempt_count: 1,
         });
         if (!recordResult.created) {
-            console.info("[PayPal] webhook: duplicate event_id", { eventId, eventType });
+            console.info("[PayPal] webhook: duplicate event_id", {
+                eventId,
+                eventType,
+            });
             return res.json({ ok: true, duplicate: true });
         }
         recordId = recordResult.event?.id ?? null;
@@ -186,7 +197,9 @@ async function POST(req, res) {
         return res.status(500).json({ message: "Failed to record webhook event" });
     }
     if (!(0, webhook_processor_1.isAllowedEventType)(eventType)) {
-        console.info("[PayPal] webhook: unsupported event type, ignoring", { eventType });
+        console.info("[PayPal] webhook: unsupported event type, ignoring", {
+            eventType,
+        });
         await paypal.recordAuditEvent("webhook_unsupported_event", {
             event_id: eventId,
             event_type: eventType,

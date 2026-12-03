@@ -2,6 +2,462 @@
 
 All notable changes to `@easypayment/medusa-payment-paypal` are documented here.
 
+## 1.3.16 — 2026-12-03
+
+Security release. Every installation should upgrade. Thanks to Marek Skiba
+for the responsible report.
+
+- **Security: payments are always verified with PayPal.** Data a storefront
+  sends when it creates a payment session is no longer stored with the
+  session. Before, it was stored, and the plugin could treat a session as paid
+  without checking PayPal. Authorization now always fetches the PayPal order
+  and checks that it belongs to the session's cart and matches the session's
+  amount and currency. A PayPal order created for another cart, or for a
+  different total, is refused.
+- **Security: the onboarding return only accepts onboarding your admin
+  started.** Each onboarding link now carries a single-use `state` that
+  expires after 2 hours. The public return URL saves seller credentials only
+  when that state matches, and takes the environment from the stored
+  attempt instead of the URL. Before, a request to the return URL could
+  replace the store's PayPal credentials.
+- **Security:** the admin PayPal connection page no longer exchanges
+  credentials passed to it in a browser message. It only refreshes its
+  status when the onboarding popup reports back.
+- If PayPal can't be reached when a cart is completed, checkout now fails and
+  the buyer can retry. It no longer falls back to the session's stored state.
+- The card-brand restriction (Advanced Card Payments → disabled cards) now
+  reads the brand from the PayPal order.
+- After upgrading, an onboarding popup that was opened before the upgrade
+  won't save credentials. Generate a new link from Settings → PayPal.
+
+## 1.3.15 — 2026-11-30
+
+Fixes reported in
+[issue #1](https://github.com/easypaymentplugins/medusa-paypal/issues/1).
+
+- **Multi-currency stores:** PayPal now works for carts in any currency
+  PayPal supports. The configured currency (`PAYPAL_CURRENCY`, default `EUR`)
+  is used only as a fallback when a cart has no currency, instead of
+  rejecting every non-EUR cart with "PayPal is configured for "EUR", but the
+  store cart uses …". A default currency is no longer saved to settings on
+  first boot, and the `EUR` that earlier versions saved is treated as a
+  fallback too, so existing installs are fixed without a migration. To keep
+  PayPal limited to one currency, set `PAYPAL_RESTRICT_CURRENCY=true`.
+- **Webhooks:** the automatically registered webhook id is now found during
+  signature verification (it was read from the wrong level of the stored
+  settings, so every delivery failed with "webhook ID not configured" unless
+  `PAYPAL_WEBHOOK_ID_*` was set).
+- **Webhooks:** registration no longer sends the invalid event names
+  `CHECKOUT.ORDER.CANCELLED` and `PAYMENT.AUTHORIZATION.DENIED`, which made
+  PayPal reject the whole registration with `VALIDATION_ERROR`.
+- **Webhooks:** the `paypal-cert-url` check accepts any https URL on
+  `paypal.com` or its subdomains (PayPal sends `api.paypal.com` and
+  `api.sandbox.paypal.com`), instead of a fixed list that rejected genuine
+  deliveries.
+- **Webhooks:** signature verification accepts PayPal's `SUCCESS` status.
+  It used to expect `VERIFIED`, so every correctly signed delivery was
+  rejected with 401.
+
+## 1.3.14 — 2026-11-30
+
+Version bump only. No code changes.
+
+## 1.3.13 — 2026-11-26
+
+README only. No code changes.
+
+- Reformatted the README so it displays correctly on the Medusa integrations
+  page as well as npm: tables are now lists, collapsible sections are now
+  regular headings, and links to the changelog and license are absolute.
+
+## 1.3.12 — 2026-11-26
+
+Code formatting only. No functional changes.
+
+## 1.3.11 — 2026-11-23
+
+Code formatting only. No functional changes.
+
+## 1.3.10 — 2026-11-18
+
+Found by running the plugin end to end in a store (onboarding, wallet and card
+checkout with Capture and Authorize).
+
+### Fixed
+
+- **Request logging no longer restarts the dev server and logs the admin
+  out.** The log was written to `logs/` inside the project. `medusa develop`
+  restarts the server whenever a file changes there, so with logging on every
+  logged request restarted it, and because admin sessions are kept in memory
+  (without Redis) each restart ended the admin's session: the PayPal pages
+  then failed with `{"message":"Unauthorized"}` moments after logging in. The
+  default folder is now `.medusa/paypal-logs` in the project, which that
+  watcher ignores and which Medusa projects already keep out of git. It is
+  resolved from the project root when the built server runs from
+  `.medusa/server`, so logs also survive rebuilds. `PAYPAL_LOG_DIR` still
+  overrides it; existing files in `logs/` are left where they are.
+- **Seller status is read with the seller's own credentials again.** 1.3.9
+  asked the partner service to read it with the partner account's credentials
+  first. Onboarding is `integration_type: FIRST_PARTY`, and for a first-party
+  integration PayPal only accepts this call from the seller: with the
+  partner's token it answers `401 AUTHORIZATION_ERROR` ("If it's a first party
+  integration this request shouldn't come with the partner scope"). The
+  attempt could never succeed, added a failed request to every status check,
+  and is removed, together with `PAYPAL_PARTNER_STATUS_URL`. The checks and
+  merchant warnings added in 1.3.9 are unchanged. The status is read for the
+  active environment only.
+- **One seller status call per onboarding instead of five.** The Connection
+  page and the onboarding exchange each asked PayPal for the seller's status,
+  some of them at the same moment. Requests that arrive together now share one
+  call, and the answer is reused for five minutes (until the credentials
+  change or a refresh is asked for).
+- **`brand_name` and `soft_descriptor` no longer say "PayPal".** The Additional
+  Settings form pre-filled "PayPal" for Brand Name and Credit Card Statement
+  Name, so stores that saved the form sent PayPal's name as their own. Both
+  fields now start empty, and a stored "PayPal" is treated as unset: the brand
+  name falls back to the store's name and no statement descriptor is sent.
+- **Readable errors on the PayPal Connection page.** A failed call showed the
+  raw response body. An expired session now reads "Your admin session has
+  expired. Reload this page and log in again.", and a failed Disconnect keeps
+  showing the connected account instead of switching to the "not connected"
+  view although nothing was disconnected.
+- **Request log entries no longer repeat the query string** (for example
+  `/store/paypal/config?cart_id=…?cart_id=…`).
+
+## 1.3.9 — 2026-11-17
+
+Changes requested by PayPal's partner integration review of 2026-11-17.
+
+### Changed
+
+- **Seller status is read with the partner's credentials.** The seller
+  onboarding status
+  (`GET /v1/customer/partners/{partner-id}/merchant-integrations/{merchant-id}`)
+  is now requested through the partner service, which calls PayPal with the
+  partner account's credentials. If the partner service cannot be reached, or
+  PayPal refuses the partner token for a seller, the plugin falls back to the
+  seller's own credentials as before. `PAYPAL_PARTNER_STATUS_URL` overrides the
+  endpoint; it is derived automatically from `PAYPAL_PARTNER_SERVICE_URL`.
+- **Create Order: `landing_page` is `LOGIN`.** The admin "Landing Page" setting
+  defaulted to "No Preference", so stores that saved the Additional Settings
+  form sent `NO_PREFERENCE`. That option is removed and a stored
+  "no_preference" is sent as `LOGIN`. The "Billing" option is now "Guest
+  checkout (card form)" and sends `GUEST_CHECKOUT`, the value
+  `experience_context` accepts (`BILLING` belonged to the deprecated
+  `application_context`).
+- **Create Order: the checkout shipping address is sent by default** with
+  `shipping_preference: SET_PROVIDED_ADDRESS`, so PayPal shows the address the
+  buyer entered in the storefront. Card orders carry the address too. This was
+  opt-in; turn it off with the new "Send Shipping Address" setting or
+  `PAYPAL_SEND_SHIPPING_ADDRESS=false`. Carts without a complete address (for
+  example digital goods) send none. If PayPal rejects the address, the order
+  is created without it rather than failing the checkout, and a stored order
+  is replaced when the buyer changes the address.
+- **Create Order: `custom_id` is no longer sent at the top level of the
+  request.** It stays on the purchase unit, which is where PayPal reads it.
+
+### Added
+
+- **Account warnings in the admin.** The PayPal Connection page now checks the
+  seller's status and tells the merchant when their PayPal email is not
+  confirmed (`primary_email_confirmed`), when the account cannot receive
+  payments (`payments_receivable`), when PayPal payments are not enabled
+  (`PPCP_STANDARD` not `SUBSCRIBED` or `PAY_WITH_PAYPAL` not `ACTIVE`), and
+  when Advanced Card payments are not enabled (`PPCP_CUSTOM` not `SUBSCRIBED`
+  or `CUSTOM_CARD_PROCESSING` not `ACTIVE`), with wording that follows the
+  vetting status. The card warning also shows on the Advanced Card Payments
+  page. New route: `GET /admin/paypal/merchant-status`.
+
+### Fixed
+
+- **The app access token is no longer minted twice while connecting.** Saving
+  the same credentials again (to add the seller's email once it was known)
+  discarded the cached token, so a second `/v1/oauth2/token` call followed
+  within seconds. The token is now kept until it expires unless the
+  credentials actually change. Saving credentials manually no longer mints a
+  separate, uncached token for the profile lookup either.
+- **Onboarding no longer makes a status call that always failed.** The seller
+  status was first requested with the token from the authorization-code
+  exchange, which PayPal answers with `401 AUTHORIZATION_ERROR`.
+
+## 1.3.8 — 2026-11-17
+
+### Changed
+
+- **README rewritten for faster setup.** Added a contents list, a "Customize"
+  table that matches the admin tabs, a "Going live" table, and split the
+  advanced material into collapsible sections (environment variables, declined
+  cards, monitoring, integration log). The connect step now names the admin
+  page and the manual-credentials link as they appear in Medusa Admin, and
+  `STORE_URL` is documented as an alias of `STOREFRONT_URL`.
+- No runtime changes.
+
+### Fixed
+
+- **README:** removed the "Start a discussion" link, which returned 404, and
+  replaced emoji that render as plain glyphs or break heading anchors on npm
+  and GitHub.
+- **package.json:** `repository.url` is now in the normalized `git+https://`
+  form, so `npm publish` no longer auto-corrects it with a warning.
+- **Formatting:** `src/api/admin/paypal/logs/route.ts` now passes
+  `prettier --check`.
+
+## 1.3.7 — 2026-11-16
+
+### Fixed
+
+- **Every request to PayPal now carries the BN code.** The
+  `PayPal-Partner-Attribution-Id` header was added by each call site, and five
+  did not: the order lookups in the storefront create-order and capture-order
+  routes, webhook signature verification, and the order `GET` and `PATCH` in
+  the invoice subscriber. Those calls went out unattributed. The header is now
+  enforced in the shared `paypalFetch` helper for all PayPal hosts, so a call
+  site can no longer omit it. Non-PayPal hosts (the partner onboarding service,
+  alert webhooks) are unaffected.
+- **Request log no longer hides authorization details.** The log redacted any
+  JSON key containing "authorization", which also blanked PayPal's
+  `payments.authorizations` block (authorization id, status, amount, expiry) in
+  authorize and order-details responses. Credentials such as `authorization`
+  and `authorization_code` are still redacted.
+
+### Security
+
+- **Request log now redacts the JS SDK `client_token`.** It embeds a live
+  PayPal access token and was written to the log file in full.
+
+## 1.3.6 — 2026-11-16
+
+### Fixed
+
+- **"Connect to PayPal" redirected the whole admin to PayPal instead of opening
+  the popup.** This happened after leaving the PayPal Connection page and
+  coming back in the same admin session. The page removed and re-added
+  PayPal's `partner.js` on every visit; running it a second time reset
+  PayPal's mini-browser to an empty placeholder, and the script that provides
+  the real one was never loaded again, so the connect button was left a plain
+  link. `partner.js` now runs once per working mini-browser, a broken or
+  half-finished load is restarted from a clean slate, and the button is only
+  shown once PayPal's click handler is actually bound to it (previously it
+  could appear before the popup code had finished loading). As a safety net, a
+  click on an unbound button is stopped and rebound rather than followed.
+
+## 1.3.5 — 2026-11-16
+
+### Fixed
+
+- **Upgraded installs now onboard through the current partner service.** The
+  partner service URL was only written to `onboarding_config` when the field
+  was empty, so stores set up on an earlier version kept sending onboarding
+  link requests to the previous service
+  (`.../ppcp-seller-onboarding/...`) instead of
+  `.../medusa-seller-onboarding/...`. For the same reason, setting
+  `PAYPAL_PARTNER_SERVICE_URL` after the first run had no effect. The stored
+  URL now follows the configured one on the next settings-defaults pass.
+- **Stored BN code is now refreshed on upgraded installs.** Stores set up before
+  the switch to `MBJ_Medusa_SI` kept the previous code
+  (`MBJTechnolabs_SI_SPB`) in `onboarding_config.bn_code`, because the settings
+  defaults only filled the field when it was empty. PayPal API calls already
+  sent the new code; the stale value only showed in the stored settings and
+  the `/admin/paypal/settings` response. It is now replaced on the next
+  settings-defaults pass.
+
+## 1.3.4 — 2026-11-13
+
+### Changed
+
+- No code changes. Version aligned with `@easypayment/medusa-paypal-ui` 1.3.4,
+  which refreshes the storefront unsupported-currency notice.
+
+## 1.3.3 — 2026-11-05
+
+### Fixed
+- **PayPal orders no longer drop `return_url` and `cancel_url` when no storefront
+  URL is configured.** With neither the admin setting nor `STOREFRONT_URL` set,
+  `/store/paypal/create-order` silently omitted both. It now falls back to the
+  request's `Origin`, only when that exactly matches a `STORE_CORS` entry
+  (wildcard and regex entries don't count), so a forged header can't choose the
+  redirect target. Set `STOREFRONT_URL` when `STORE_CORS` can't list your
+  storefront exactly.
+- **PayPal onboarding fails on new installs.** Since 1.1.0 the seller nonce
+  defaulted to a random value, but the hosted partner service mints every
+  onboarding link with its own fixed nonce (the link request never sends one).
+  The final `authorization_code` exchange therefore sent a mismatched PKCE
+  `code_verifier` and PayPal rejected it, so the seller was never connected.
+  Only installs whose settings predate 1.1.0 kept working. The default is the
+  partner service's nonce again, and a stored random nonce is replaced on the
+  next settings read. `PAYPAL_SELLER_NONCE` should now only be set alongside a
+  custom `PAYPAL_PARTNER_SERVICE_URL`.
+
+## 1.3.2 — 2026-10-07
+
+### Changed
+- **Create-order no longer uses PayPal's deprecated `application_context`.**
+  Wallet orders send `payment_source.paypal.experience_context` (brand_name =
+  merchant name, falling back to the store's own name; `landing_page: LOGIN`;
+  `user_action: PAY_NOW`; return/cancel URLs; shipping preference), and card
+  orders carry the 3DS redirect URLs in
+  `payment_source.card.experience_context`. Per PayPal partner integration
+  review (2026-10-06).
+
+## 1.3.1 — 2026-10-06
+
+_(Published as 1.3.1: the 1.3.0 version number was burned by an interrupted npm publish and can't be reused.)_
+
+### Fixed
+- **A missing or zero refund amount can no longer trigger a full refund.** A
+  PayPal refund request with an empty body refunds the FULL remaining capture;
+  previously a nullish/zero/NaN amount fell through to exactly that. Refunds
+  now require an explicit positive amount (shared validation in the base
+  provider) and always send it — the unbounded-refund path is unreachable.
+- **Webhook events are no longer silently dropped when the session-scan
+  fallback hits its page limit.** Events whose session may lie beyond the scan
+  window (and events whose lookup failed on infrastructure errors) are now
+  retried on the normal backoff schedule and eventually dead-lettered —
+  observable instead of lost.
+- The "capture persisted?" CRITICAL log check inspected only top-level keys
+  and never fired for the nested `{ paypal: { capture_id } }` shape every
+  caller uses; it now checks inside the envelope.
+- Card refunds now send the merchant's refund reason as `note_to_payer` and
+  record it in session/audit data, matching the wallet provider (the two
+  implementations had drifted).
+
+### Added
+- **Structured card-decline responses.** When PayPal declines a capture,
+  `/store/paypal/capture-order` now answers `402` with a buyer-friendly
+  `message` and a `decline` object — `{ code, message, retryable, avs_code?,
+  cvv_code? }` mapped from PayPal processor response codes and issue names —
+  instead of a generic 500, so storefronts can say "insufficient funds, try
+  another card" and decide whether to offer a retry.
+- **Opt-in shipping address on PayPal orders** (`PAYPAL_SEND_SHIPPING_ADDRESS`
+  env var or the `sendShippingAddress` additional setting): sends the cart's
+  shipping address with `SET_PROVIDED_ADDRESS`, improving PayPal Seller
+  Protection eligibility. Fetched in a separate query so the totals
+  computation is untouched.
+- **Dead-letter alerts.** Webhook events that exhaust their retries (or fail
+  non-retryably) now push an alert to `PAYPAL_ALERT_WEBHOOK_URLS` — the alert
+  mechanism existed but nothing called it.
+- **Settings cache** (`PAYPAL_SETTINGS_CACHE_MS`, default 15s, `0` disables):
+  plugin settings were read from the DB several times per request; both the
+  module service and the credential resolver now share a short-TTL cache,
+  invalidated immediately on an admin save.
+- **Client-token caching.** The unauthenticated `/store/paypal/config` route
+  minted a fresh browser client token (an outbound PayPal call) on every hit;
+  tokens are now cached until shortly before PayPal's stated expiry with
+  single-flight refresh, and the cache is cleared on credential/environment
+  changes. The config route is also covered by the opt-in rate limiter now.
+
+### Changed
+- **PayPal partner attribution (BN) code changed to `MBJ_Medusa_SI`** — the
+  Medusa-platform code PayPal assigned (2026-10-06), sent on every REST call
+  as `PayPal-Partner-Attribution-Id` (previously `MBJTechnolabs_SI_SPB`).
+- Transient-failure retries (bounded, jittered, idempotent via
+  `PayPal-Request-Id`) now also cover the storefront capture route, void /
+  cancel, authorize-on-approve, and order lookups — previously only provider
+  captures and refunds retried. Plain network failures (`fetch failed`,
+  `ECONNRESET`, DNS) are now classified retryable; an open circuit breaker is
+  no longer retried (the breaker stays open longer than any retry window);
+  and the discarded body of a retried 5xx response is drained so its socket
+  returns to the pool.
+- The webhook-event model now declares the indexes its migrations created
+  (transmission-id dedup, retry sweep, event type), so `db:generate` diffs
+  stay clean.
+- The PayPal partner attribution (BN) code is defined once and the admin
+  payment-sessions route reuses the central provider-id constants; removed a
+  dead currency helper.
+
+### Dev
+- ESLint (typescript-eslint) added and clean; lint + format checks run in CI.
+- 27 new tests (182 total): refund-amount validation on both providers,
+  decline-code mapping, settings cache, webhook scan-limit retry behavior,
+  and the new fetch retry/circuit-breaker classification.
+- `package.json` `files` no longer lists a `scripts` folder that doesn't
+  exist inside the package.
+
+## 1.2.8 — 2026-09-28
+
+### Changed
+- `isPayPalProviderId` is now a type guard and the `PayPalProviderId` type is
+  exported (aligned with `@easypayment/medusa-paypal-ui` 1.2.8). No runtime
+  behavior changes.
+
+## 1.2.7 — 2026-09-23
+
+### Changed
+- Code formatting only, no behavior changes. Version aligned with
+  `@easypayment/medusa-paypal-ui` 1.2.7 — both packages now share the same
+  version number.
+
+## 1.2.6 — 2026-09-21
+
+### Changed
+- Maintenance release, no code changes. Published alongside
+  `@easypayment/medusa-paypal-ui` 1.2.3 (formatting-only).
+
+## 1.2.5 — 2026-09-14
+
+### Fixed
+- **Partial captures after the first one were never sent to PayPal.** Both
+  providers' `capturePayment` short-circuited whenever the session already
+  carried a `capture_id` — which is always the case after a first partial
+  capture — and reported success without calling PayPal. Medusa then showed
+  the full amount as captured while PayPal had only taken the first slice
+  (reproduced: 20 + 30 on a 50 EUR authorization → Medusa 50 captured, PayPal
+  20). Capture decisions are now driven by what PayPal actually holds for the
+  order, reconciled against Medusa's own capture ledger: the remaining amount
+  is captured, a request above what remains is refused (not silently
+  clamped), a fully-captured order is an idempotent success, and funds that
+  are still PENDING are never booked as captured. Money PayPal holds that
+  Medusa has not booked — a capture whose Medusa write failed and is being
+  retried with a fresh capture row (fresh `PayPal-Request-Id`), or a
+  storefront capture the session never recorded — is treated as the capture
+  being booked instead of being taken from the buyer a second time. The
+  capture that exhausts the session amount now closes the authorization
+  (`final_capture`). The logic lives once in the shared base provider instead
+  of two diverging copies.
+
+  > **Upgrade note:** if you used partial captures on 1.2.4 or earlier, Medusa
+  > may show more captured than PayPal actually took. Check PayPal for
+  > authorizations still in `PARTIALLY_CAPTURED` state and capture the
+  > remainder from the PayPal dashboard; the plugin cannot repair those
+  > retroactively because Medusa already considers them fully captured.
+- **Line items sent to PayPal no longer include a bogus "Line Item Amount
+  Offset" or a fabricated `shipping_discount`.** Medusa v2's `cart.subtotal`
+  includes shipping and `shipping_total` includes the tax on shipping (which
+  `tax_total` also carries), so with **Send Item Details** on every cart with
+  a shipping charge got an offset item worth the shipping fee plus a fake
+  discount to make the totals balance. The breakdown now uses `item_subtotal`,
+  the pre-tax `shipping_subtotal` and `discount_subtotal` — the figures
+  Medusa's own total is built from — so `item_total + shipping + tax_total −
+  discount` equals the order total exactly (verified with tax, promotion and
+  shipping combined). The previous drift reconciliation is kept as a safety
+  net.
+- **`POST /store/paypal-complete` no longer claims "Payment was processed"
+  for a payment that was never approved.** When the provider rejects the
+  session (buyer never approved, capture declined) the route now answers
+  `402` with the real reason and `payment_authorized: false`, so a storefront
+  does not tell the buyer "do not pay again" for money that was never taken.
+  Transient errors keep the retryable 5xx. The check uses
+  `MedusaError.isMedusaError` rather than `instanceof`, which is false across
+  the payment-module boundary.
+- `POST /store/payment-collections/:id/payment-sessions` surfaces the core
+  workflow's real error message instead of `[object Object]`.
+
+### Changed
+- Capture and refund calls send `Prefer: return=representation`, so the
+  capture/refund entries stored on the session carry amount, status and
+  `final_capture` instead of the id/status/links stub.
+
+## 1.2.4 — 2026-09-11
+
+### Changed
+- **Code formatting & documentation only — no behavior changes.** The whole
+  source tree is now formatted with Prettier (`npm run format` /
+  `npm run format:check`; config in `.prettierrc`, plus `.editorconfig`), and
+  every module, provider, model, API route, and admin component carries JSDoc.
+  Two misplaced doc blocks were re-attached to the code they describe, empty
+  `catch {}` blocks now state their intent, and a few naming/unused-parameter
+  inconsistencies were tidied (`_input` → `input` in the card provider).
+
 ## 1.2.3 — 2026-09-08
 
 ### Changed

@@ -19,20 +19,31 @@ export async function GET(_req: MedusaRequest, res: MedusaResponse) {
   })
 }
 
-// Typed as AuthenticatedMedusaRequest: every /admin/* route is gated by
-// Medusa's built-in admin authentication, so this credential-exchange endpoint
-// only runs for an authenticated admin. The typed request makes that contract
-// explicit (and gives access to the authenticated actor if ever needed).
-export async function POST(req: AuthenticatedMedusaRequest, res: MedusaResponse) {
+/**
+ * POST /admin/paypal/onboard-complete — exchange PayPal's `authCode` +
+ * `sharedId` for seller credentials (idempotent).
+ *
+ * Typed as AuthenticatedMedusaRequest: every /admin/* route is gated by
+ * Medusa's built-in admin authentication, so this credential-exchange endpoint
+ * only runs for an authenticated admin. The typed request makes that contract
+ * explicit (and gives access to the authenticated actor if ever needed).
+ */
+export async function POST(
+  req: AuthenticatedMedusaRequest,
+  res: MedusaResponse
+) {
   const paypal = req.scope.resolve<PayPalModuleService>("paypal_onboarding")
-  const body = req.body as { authCode?: string; sharedId?: string; env?: "sandbox" | "live" }
+  const body = req.body as {
+    authCode?: string
+    sharedId?: string
+    env?: "sandbox" | "live"
+  }
 
   if (!body?.authCode || !body?.sharedId) {
     return res.status(400).json({ message: "Missing authCode/sharedId" })
   }
 
   try {
-
     await paypal.exchangeAndSaveSellerCredentials({
       authCode: body.authCode,
       sharedId: body.sharedId,

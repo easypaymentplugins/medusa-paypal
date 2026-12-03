@@ -26,5 +26,17 @@ export declare function findPayPalSessionForCart(cartId: string, scope: any): Pr
  * Returns null when none is present.
  */
 export declare function getStoredPayPalOrderId(sessionData?: Record<string, any> | null): string | null;
+/**
+ * Shallow-merge `extraData` into a payment session's `data`, preserving the
+ * session's amount/currency. Callers that update the nested `paypal` object are
+ * responsible for spreading its existing keys (see `getStoredPayPalOrderId`).
+ *
+ * The write is retried a few times before giving up: when this runs right after
+ * a successful PayPal capture, a transient DB blip that loses the write means
+ * the money is captured but Medusa never records it. A bounded retry closes the
+ * common transient-failure window; if every attempt fails the error is
+ * re-thrown (with a CRITICAL log for capture/order data) so the caller can react
+ * — the webhook and paypal-complete's live re-derivation remain the backstop.
+ */
 export declare function updatePayPalSessionData(sessionId: string, extraData: Record<string, any>, scope: any): Promise<void>;
 //# sourceMappingURL=payment-session.d.ts.map

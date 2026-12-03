@@ -50,11 +50,13 @@ const LABEL_OPTIONS: { value: ButtonLabel; label: string }[] = [
   { value: "pay", label: "Pay" },
 ]
 
+/** Settings → PayPal → PayPal Settings (enable toggle, title, Smart Button styling). */
 export default function PayPalSettingsTab() {
   const [form, setForm] = useState<PayPalSettingsForm>({
     enabled: true,
     title: "PayPal",
-    description: "Pay via PayPal; you can pay with your credit card if you don't have a PayPal account",
+    description:
+      "Pay via PayPal; you can pay with your credit card if you don't have a PayPal account",
     buttonColor: "gold",
     buttonShape: "rect",
     buttonWidth: "medium",
@@ -71,13 +73,13 @@ export default function PayPalSettingsTab() {
   useEffect(() => {
     if (didInit.current) return
     didInit.current = true
-
     ;(async () => {
       try {
         setLoading(true)
-        const json = await adminFetch<{ data?: { paypal_settings?: PayPalSettingsForm }; paypal_settings?: PayPalSettingsForm }>(
-          "/admin/paypal/settings"
-        )
+        const json = await adminFetch<{
+          data?: { paypal_settings?: PayPalSettingsForm }
+          paypal_settings?: PayPalSettingsForm
+        }>("/admin/paypal/settings")
         const payload = (json?.data ?? json) as any
         const saved = payload?.paypal_settings
         if (saved && typeof saved === "object") {
@@ -87,6 +89,7 @@ export default function PayPalSettingsTab() {
           }))
         }
       } catch {
+        // Keep the defaults if settings can't be loaded; saving still works.
       } finally {
         setLoading(false)
       }
@@ -97,13 +100,15 @@ export default function PayPalSettingsTab() {
     try {
       setSaving(true)
       const cleaned = { ...form }
-      const json = await adminFetch<{ data?: { paypal_settings?: PayPalSettingsForm }; paypal_settings?: PayPalSettingsForm }>(
-        "/admin/paypal/settings",
-        {
-          method: "POST",
-          body: { paypal_settings: cleaned as unknown as Record<string, unknown> },
-        }
-      )
+      const json = await adminFetch<{
+        data?: { paypal_settings?: PayPalSettingsForm }
+        paypal_settings?: PayPalSettingsForm
+      }>("/admin/paypal/settings", {
+        method: "POST",
+        body: {
+          paypal_settings: cleaned as unknown as Record<string, unknown>,
+        },
+      })
       const payload = (json?.data ?? json) as any
       const saved = payload?.paypal_settings
       if (saved && typeof saved === "object") {
@@ -117,23 +122,21 @@ export default function PayPalSettingsTab() {
       setToast({
         kind: "error",
         message:
-          (e instanceof Error ? e.message : "") ||
-          "Failed to save settings.",
+          (e instanceof Error ? e.message : "") || "Failed to save settings.",
       })
     } finally {
       setSaving(false)
     }
   }
 
-
   return (
     <div className="p-6">
       <div className="flex flex-col gap-6">
         <div className="flex items-start justify-between gap-4">
           <div>
-            <h1 className="text-xl font-semibold text-ui-fg-base">PayPal Gateway By Easy Payment</h1>
-          </div>
-          <div className="flex items-center gap-2">
+            <h1 className="text-xl font-semibold text-ui-fg-base">
+              PayPal Gateway By Easy Payment
+            </h1>
           </div>
         </div>
 
@@ -144,7 +147,7 @@ export default function PayPalSettingsTab() {
         <SectionCard
           title="PayPal Settings"
           description="Enable PayPal and configure checkout title."
-          right={(
+          right={
             <div className="flex items-center gap-3">
               <button
                 type="button"
@@ -154,9 +157,11 @@ export default function PayPalSettingsTab() {
               >
                 {saving ? "Saving..." : "Save settings"}
               </button>
-              {loading ? <span className="text-sm text-ui-fg-subtle">Loading…</span> : null}
+              {loading ? (
+                <span className="text-sm text-ui-fg-subtle">Loading…</span>
+              ) : null}
             </div>
-          )}
+          }
         >
           <div className="divide-y divide-ui-border-base">
             <FieldRow label="Enable/Disable">
@@ -164,7 +169,9 @@ export default function PayPalSettingsTab() {
                 <input
                   type="checkbox"
                   checked={form.enabled}
-                  onChange={(e) => setForm((p) => ({ ...p, enabled: e.target.checked }))}
+                  onChange={(e) =>
+                    setForm((p) => ({ ...p, enabled: e.target.checked }))
+                  }
                   className="h-4 w-4 rounded border-ui-border-base"
                 />
                 <span className="text-sm text-ui-fg-base">Enable PayPal</span>
@@ -175,12 +182,13 @@ export default function PayPalSettingsTab() {
               <input
                 id="pp-title"
                 value={form.title}
-                onChange={(e) => setForm((p) => ({ ...p, title: e.target.value }))}
+                onChange={(e) =>
+                  setForm((p) => ({ ...p, title: e.target.value }))
+                }
                 className="w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive"
                 placeholder="PayPal"
               />
             </FieldRow>
-
           </div>
         </SectionCard>
 
@@ -189,12 +197,16 @@ export default function PayPalSettingsTab() {
           description="Control PayPal Smart Button styling (color/shape/size/label)."
         >
           <div className="divide-y divide-ui-border-base">
-
             <FieldRow label="Button Color" htmlFor="pp-btn-color">
               <select
                 id="pp-btn-color"
                 value={form.buttonColor}
-                onChange={(e) => setForm((p) => ({ ...p, buttonColor: e.target.value as ButtonColor }))}
+                onChange={(e) =>
+                  setForm((p) => ({
+                    ...p,
+                    buttonColor: e.target.value as ButtonColor,
+                  }))
+                }
                 className="w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive"
               >
                 {COLOR_OPTIONS.map((o) => (
@@ -209,7 +221,12 @@ export default function PayPalSettingsTab() {
               <select
                 id="pp-btn-shape"
                 value={form.buttonShape}
-                onChange={(e) => setForm((p) => ({ ...p, buttonShape: e.target.value as ButtonShape }))}
+                onChange={(e) =>
+                  setForm((p) => ({
+                    ...p,
+                    buttonShape: e.target.value as ButtonShape,
+                  }))
+                }
                 className="w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive"
               >
                 {SHAPE_OPTIONS.map((o) => (
@@ -224,7 +241,12 @@ export default function PayPalSettingsTab() {
               <select
                 id="pp-btn-width"
                 value={form.buttonWidth}
-                onChange={(e) => setForm((p) => ({ ...p, buttonWidth: e.target.value as ButtonWidth }))}
+                onChange={(e) =>
+                  setForm((p) => ({
+                    ...p,
+                    buttonWidth: e.target.value as ButtonWidth,
+                  }))
+                }
                 className="w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive"
               >
                 {WIDTH_OPTIONS.map((o) => (
@@ -239,7 +261,12 @@ export default function PayPalSettingsTab() {
               <select
                 id="pp-btn-height"
                 value={String(form.buttonHeight)}
-                onChange={(e) => setForm((p) => ({ ...p, buttonHeight: Number(e.target.value) }))}
+                onChange={(e) =>
+                  setForm((p) => ({
+                    ...p,
+                    buttonHeight: Number(e.target.value),
+                  }))
+                }
                 className="w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive"
               >
                 {HEIGHT_OPTIONS.map((h) => (
@@ -254,7 +281,12 @@ export default function PayPalSettingsTab() {
               <select
                 id="pp-btn-label"
                 value={form.buttonLabel}
-                onChange={(e) => setForm((p) => ({ ...p, buttonLabel: e.target.value as ButtonLabel }))}
+                onChange={(e) =>
+                  setForm((p) => ({
+                    ...p,
+                    buttonLabel: e.target.value as ButtonLabel,
+                  }))
+                }
                 className="w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive"
               >
                 {LABEL_OPTIONS.map((o) => (
@@ -266,7 +298,6 @@ export default function PayPalSettingsTab() {
             </FieldRow>
           </div>
         </SectionCard>
-
       </div>
     </div>
   )

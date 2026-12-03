@@ -1,8 +1,30 @@
 import { defineMiddlewares } from "@medusajs/framework/http"
 import { createRateLimiter } from "./utils/rate-limit"
+import { createInboundLogger } from "./utils/request-logger"
 
 export default defineMiddlewares({
   routes: [
+    // Opt-in request/response logging for the plugin's API routes. One catch-all
+    // per namespace is enough — every /store/paypal/*, /admin/paypal/* and
+    // /hooks/paypal/* request matches its namespace entry, and the logger
+    // de-dupes per request so overlapping matchers can't double-log. It is a
+    // pass-through unless logging is enabled in settings.
+    {
+      matcher: "/store/paypal/:path*",
+      middlewares: [createInboundLogger()],
+    },
+    {
+      matcher: "/store/paypal-complete",
+      middlewares: [createInboundLogger()],
+    },
+    {
+      matcher: "/admin/paypal/:path*",
+      middlewares: [createInboundLogger()],
+    },
+    {
+      matcher: "/hooks/paypal/:path*",
+      middlewares: [createInboundLogger()],
+    },
     {
       // Keep the exact bytes PayPal signed (`req.rawBody`) so webhook signature
       // verification hashes the original payload, not a re-serialized copy. This
@@ -54,8 +76,12 @@ export default defineMiddlewares({
       middlewares: [createRateLimiter("paypal-complete")],
     },
     {
-      matcher: "/store/paypal/:path*",
-      middlewares: [],
+      // The config route is unauthenticated and (when card payments are on)
+      // mints a client token — cached now, but still worth capping so an
+      // anonymous flood can't hammer the DB/settings reads behind it.
+      matcher: "/store/paypal/config",
+      method: ["GET"],
+      middlewares: [createRateLimiter("config")],
     },
   ],
 })

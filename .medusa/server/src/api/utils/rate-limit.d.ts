@@ -11,5 +11,9 @@ export type RateLimiterOptions = {
     /** Env var for the window; defaults to PAYPAL_RATE_LIMIT_WINDOW_MS. */
     windowEnvVar?: string;
 };
+/**
+ * Build a fixed-window rate-limit middleware with its own bucket map. `scope`
+ * namespaces the buckets so limiters on different routes never share counts.
+ */
 export declare function createRateLimiter(scope: string, options?: RateLimiterOptions): (req: MedusaRequest, res: MedusaResponse, next: MedusaNextFunction) => void | MedusaResponse;
 //# sourceMappingURL=rate-limit.d.ts.map

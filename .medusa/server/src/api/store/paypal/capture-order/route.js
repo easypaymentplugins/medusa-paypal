@@ -6,8 +6,10 @@ const crypto_1 = require("crypto");
 const paypal_auth_1 = require("../../../../modules/paypal/utils/paypal-auth");
 const partner_1 = require("../../../../modules/paypal/utils/partner");
 const paypal_fetch_1 = require("../../../../modules/paypal/utils/paypal-fetch");
+const decline_codes_1 = require("../../../../modules/paypal/utils/decline-codes");
 const status_utils_1 = require("../../../../modules/paypal/payment-provider/status-utils");
 const payment_session_1 = require("../../../../modules/paypal/utils/payment-session");
+/** Shape of a PayPal order id — rejects anything that is not one before it hits the API. */
 const PAYPAL_ORDER_ID_RE = /^[A-Z0-9]{10,25}$/;
 function resolveIdempotencyKey(req, suffix, fallback) {
     const header = req.headers["idempotency-key"] ||
@@ -51,6 +53,7 @@ async function attachPayPalCaptureToSession(cartId, orderId, capture, scope) {
         return false;
     }
 }
+/** Authorize-intent counterpart of `attachPayPalCaptureToSession`; same contract. */
 async function attachPayPalAuthorizationToSession(cartId, orderId, authorization, scope) {
     const session = await (0, payment_session_1.findPayPalSessionForCart)(cartId, scope);
     if (!session) {
@@ -128,6 +131,14 @@ async function getExistingCompletedCapture(cartId, orderId, scope, fetchLiveOrde
         return null;
     }
 }
+/**
+ * POST /store/paypal/capture-order — capture (or, for authorize-intent
+ * merchants, authorize) the PayPal order the buyer just approved.
+ *
+ * Fail-closed: the supplied `order_id` must equal the id create-order stored
+ * on this cart's session, and only a COMPLETED capture is reported as success.
+ * Responds `{ capture }` or `{ authorization }` with the raw PayPal resource.
+ */
 async function POST(req, res) {
     const paypal = req.scope.resolve("paypal_onboarding");
     const logger = req.scope.resolve(utils_1.ContainerRegistrationKeys.LOGGER);
@@ -139,7 +150,9 @@ async function POST(req, res) {
         const cartId = body.cart_id;
         const orderId = body.order_id;
         if (!cartId || !orderId) {
-            return res.status(400).json({ message: "cart_id and order_id are required" });
+            return res
+                .status(400)
+                .json({ message: "cart_id and order_id are required" });
         }
         if (typeof cartId !== "string" || !cartId.startsWith("cart_")) {
             return res.status(400).json({ message: "Invalid cart_id format" });
@@ -169,7 +182,7 @@ async function POST(req, res) {
         const base = (0, paypal_auth_1.getPayPalApiBase)(creds.environment);
         const accessToken = await paypal.getAppAccessToken();
         const fetchLiveOrder = async () => {
-            const resp = await (0, paypal_fetch_1.paypalFetch)(`${base}/v2/checkout/orders/${encodeURIComponent(orderId)}`, {
+            const resp = await (0, paypal_fetch_1.paypalFetchWithRetry)(`${base}/v2/checkout/orders/${encodeURIComponent(orderId)}`, {
                 method: "GET",
                 headers: {
                     Authorization: `Bearer ${accessToken}`,
@@ -203,7 +216,9 @@ async function POST(req, res) {
         const endpoint = paymentAction === "authorize"
             ? `${base}/v2/checkout/orders/${safeOrderId}/authorize`
             : `${base}/v2/checkout/orders/${safeOrderId}/capture`;
-        const ppResp = await (0, paypal_fetch_1.paypalFetch)(endpoint, {
+        // Retry transient 5xx/429/timeout/network errors: the PayPal-Request-Id
+        // makes the capture idempotent, so a retry replays the same capture.
+        const ppResp = await (0, paypal_fetch_1.paypalFetchWithRetry)(endpoint, {
             method: "POST",
             headers: {
                 Authorization: `Bearer ${accessToken}`,
@@ -215,6 +230,26 @@ async function POST(req, res) {
         const ppText = await ppResp.text();
         debugId = ppResp.headers.get("paypal-debug-id");
         if (!ppResp.ok) {
+            // A 4xx decline (INSTRUMENT_DECLINED & co.) is the buyer's problem to
+            // fix, not a server failure: surface a structured, buyer-readable
+            // decline instead of a generic 500.
+            let errBody = null;
+            try {
+                errBody = JSON.parse(ppText);
+            }
+            catch {
+                // non-JSON error body — fall through to the generic error
+            }
+            const decline = (0, decline_codes_1.extractPayPalDecline)(errBody);
+            if (decline && ppResp.status < 500) {
+                logger.warn(`[paypal] capture declined (request_id=${requestId}, order_id=${orderId}, code=${decline.code}${debugId ? `, debug_id=${debugId}` : ""})`);
+                await paypal.recordMetric("capture_order_declined").catch(() => { });
+                return res.status(402).json({
+                    message: decline.message,
+                    decline,
+                    request_id: requestId,
+                });
+            }
             throw new Error(`PayPal capture error (${ppResp.status}): ${ppText}${debugId ? ` debug_id=${debugId}` : ""}`);
         }
         const payload = JSON.parse(ppText);
@@ -230,6 +265,20 @@ async function POST(req, res) {
             // only a COMPLETED capture is reported as success — the webhook will
             // reconcile a later PENDING→COMPLETED transition.
             const captureStatus = (0, status_utils_1.extractCaptureStatus)(payload);
+            if (captureStatus === "DECLINED" || captureStatus === "FAILED") {
+                const decline = (0, decline_codes_1.extractPayPalDecline)(payload) ?? {
+                    code: captureStatus,
+                    message: "The payment was declined. Please try again or use a different payment method.",
+                    retryable: true,
+                };
+                logger.warn(`[paypal] capture declined (request_id=${requestId}, order_id=${orderId}, code=${decline.code}${debugId ? `, debug_id=${debugId}` : ""})`);
+                await paypal.recordMetric("capture_order_declined").catch(() => { });
+                return res.status(402).json({
+                    message: decline.message,
+                    decline,
+                    request_id: requestId,
+                });
+            }
             if (captureStatus !== "COMPLETED") {
                 throw new Error(`PayPal capture did not complete (status=${captureStatus || "UNKNOWN"})${debugId ? ` debug_id=${debugId}` : ""}`);
             }
@@ -249,12 +298,16 @@ async function POST(req, res) {
                     : "capture_order_persist_failed");
             }
             catch {
+                // Metrics are best-effort.
             }
         }
         try {
-            await paypal.recordMetric(paymentAction === "authorize" ? "authorize_order_success" : "capture_order_success");
+            await paypal.recordMetric(paymentAction === "authorize"
+                ? "authorize_order_success"
+                : "capture_order_success");
         }
         catch {
+            // Metrics are best-effort; the capture already succeeded.
         }
         return paymentAction === "authorize"
             ? res.json({ authorization: payload })
@@ -274,8 +327,12 @@ async function POST(req, res) {
             await paypal.recordMetric("capture_order_failed");
         }
         catch {
+            // Audit/metric writes are best-effort.
         }
-        return res.status(500).json({ message: "Failed to capture PayPal order", request_id: requestId });
+        return res.status(500).json({
+            message: "Failed to capture PayPal order",
+            request_id: requestId,
+        });
     }
 }
 //# sourceMappingURL=route.js.map

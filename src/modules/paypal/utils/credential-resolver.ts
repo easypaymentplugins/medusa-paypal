@@ -1,4 +1,6 @@
 import { recordMetricAtomic } from "./metrics"
+import { getCachedSettings, setCachedSettings } from "./settings-cache"
+import { setRequestLoggingEnabled } from "./request-logger"
 import { PAYPAL_PARTNER_ATTRIBUTION_ID as BN_CODE } from "./partner"
 import { paypalFetch } from "./paypal-fetch"
 import { decryptSecret, encryptSecret } from "./secret-crypto"
@@ -58,6 +60,58 @@ export class PayPalCredentialResolver {
   }
 
   /**
+   * Server-side facts about a payment session, read from the database rather
+   * than from the session's `data` blob: the session's own amount and
+   * currency, and the cart its payment collection belongs to. Medusa passes
+   * the session id to `authorizePayment` as `context.idempotency_key`.
+   * Returns null when the session can't be read.
+   */
+  async getSessionBinding(sessionId: string): Promise<{
+    cartId: string | null
+    amount: number | null
+    currencyCode: string | null
+  } | null> {
+    try {
+      if (!sessionId || typeof sessionId !== "string") return null
+      const rows = await this.db("payment_session")
+        .select(
+          "payment_collection_id",
+          "amount",
+          "raw_amount",
+          "currency_code"
+        )
+        .where("id", sessionId)
+        .whereNull("deleted_at")
+        .limit(1)
+      const row = rows?.[0]
+      if (!row) return null
+
+      const raw = row.raw_amount
+      const fromRaw =
+        raw && typeof raw === "object" && raw.value !== undefined
+          ? Number(raw.value)
+          : NaN
+      const amount = Number.isFinite(fromRaw) ? fromRaw : Number(row.amount)
+
+      const links = await this.db("cart_payment_collection")
+        .select("cart_id")
+        .where("payment_collection_id", row.payment_collection_id)
+        .whereNull("deleted_at")
+        .limit(1)
+
+      return {
+        cartId: links?.[0]?.cart_id ? String(links[0].cart_id) : null,
+        amount: Number.isFinite(amount) ? amount : null,
+        currencyCode: row.currency_code
+          ? String(row.currency_code).toUpperCase()
+          : null,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  /**
    * Resolve the amount an admin actually requested for a capture.
    *
    * Medusa does NOT pass the requested capture amount to the provider — only
@@ -66,7 +120,9 @@ export class PayPalCredentialResolver {
    * over-charges the buyer on partial captures. Returns null when the id
    * doesn't resolve (caller falls back to the session amount).
    */
-  async getRequestedCaptureAmount(captureRowId: string): Promise<number | null> {
+  async getRequestedCaptureAmount(
+    captureRowId: string
+  ): Promise<number | null> {
     try {
       if (!captureRowId || typeof captureRowId !== "string") return null
       const rows = await this.db("capture")
@@ -83,6 +139,46 @@ export class PayPalCredentialResolver {
       }
       const v = Number(row.amount)
       return Number.isFinite(v) && v > 0 ? v : null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Sum of the capture amounts Medusa has already booked on the same payment
+   * as `captureRowId`, EXCLUDING that row (which Medusa creates before calling
+   * the provider). Lets `capturePayment` reconcile against Medusa's own ledger:
+   * whatever PayPal holds beyond this figure is a capture Medusa lost track of
+   * (its write failed and the admin is retrying with a fresh row) and must not
+   * be taken from the buyer a second time. Returns null when the row can't be
+   * resolved, in which case the caller falls back to PayPal's remaining amount.
+   */
+  async getBookedCaptureTotal(captureRowId: string): Promise<number | null> {
+    try {
+      if (!captureRowId || typeof captureRowId !== "string") return null
+      const rows = await this.db("capture")
+        .select("payment_id")
+        .where("id", captureRowId)
+        .whereNull("deleted_at")
+        .limit(1)
+      const paymentId = rows?.[0]?.payment_id
+      if (!paymentId) return null
+      const others = await this.db("capture")
+        .select("amount", "raw_amount")
+        .where("payment_id", paymentId)
+        .whereNot("id", captureRowId)
+        .whereNull("deleted_at")
+      let total = 0
+      for (const row of others || []) {
+        const raw = row?.raw_amount
+        const fromRaw =
+          raw && typeof raw === "object" && raw.value !== undefined
+            ? Number(raw.value)
+            : NaN
+        const v = Number.isFinite(fromRaw) ? fromRaw : Number(row?.amount)
+        if (Number.isFinite(v) && v > 0) total += v
+      }
+      return total
     } catch {
       return null
     }
@@ -203,17 +299,21 @@ export class PayPalCredentialResolver {
     const newExpiresAt = new Date(Date.now() + expiresIn * 1000)
 
     if (row?.id) {
-      await this.db("paypal_connection").where("id", row.id).update({
-        app_access_token: encryptSecret(accessToken),
-        app_access_token_expires_at: newExpiresAt,
-        updated_at: new Date(),
-      })
+      await this.db("paypal_connection")
+        .where("id", row.id)
+        .update({
+          app_access_token: encryptSecret(accessToken),
+          app_access_token_expires_at: newExpiresAt,
+          updated_at: new Date(),
+        })
     }
 
     return accessToken
   }
 
   async getSettings(): Promise<ResolvedSettings> {
+    const cached = getCachedSettings<ResolvedSettings>("resolver-settings")
+    if (cached) return cached
     try {
       // Deterministic singleton read (oldest row wins) — must match the module
       // service's getSettings ordering so both containers agree on the same
@@ -225,7 +325,7 @@ export class PayPalCredentialResolver {
         .limit(1)
 
       const data = (rows?.[0]?.data || {}) as Record<string, any>
-      return {
+      const resolved: ResolvedSettings = {
         additionalSettings: (data.additional_settings || {}) as Record<
           string,
           unknown
@@ -236,6 +336,16 @@ export class PayPalCredentialResolver {
         >,
         apiDetails: (data.api_details || {}) as Record<string, unknown>,
       }
+      setCachedSettings("resolver-settings", resolved)
+      // Sync the request-logging flag for THIS container (payment module runs
+      // isolated from the app container, so it needs its own sync).
+      try {
+        const addl = resolved.additionalSettings as Record<string, unknown>
+        setRequestLoggingEnabled(!!(addl?.debugLogging ?? addl?.debug_logging))
+      } catch {
+        // never let a logging-flag sync break settings reads
+      }
+      return resolved
     } catch {
       return {
         additionalSettings: {},

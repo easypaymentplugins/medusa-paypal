@@ -12,6 +12,10 @@ type Props = {
   onClose: () => void
 }
 
+/**
+ * Fixed-position notification that auto-dismisses (errors linger longer).
+ * Render it unconditionally and drive it through `toast` state.
+ */
 export default function Toast({ toast, onClose }: Props) {
   useEffect(() => {
     if (!toast) return
@@ -29,13 +33,20 @@ export default function Toast({ toast, onClose }: Props) {
       <div
         className={[
           "min-w-[280px] max-w-[420px] rounded-lg border px-4 py-3 shadow-md",
-          isSuccess ? "border-emerald-500/30 bg-emerald-500/10" : "border-rose-500/30 bg-rose-500/10",
+          isSuccess
+            ? "border-emerald-500/30 bg-emerald-500/10"
+            : "border-rose-500/30 bg-rose-500/10",
         ].join(" ")}
         role={isSuccess ? "status" : "alert"}
         aria-live={isSuccess ? "polite" : "assertive"}
       >
         <div className="flex items-start gap-3">
-          <div className={["mt-0.5 h-2.5 w-2.5 rounded-full", isSuccess ? "bg-emerald-500" : "bg-rose-500"].join(" ")} />
+          <div
+            className={[
+              "mt-0.5 h-2.5 w-2.5 rounded-full",
+              isSuccess ? "bg-emerald-500" : "bg-rose-500",
+            ].join(" ")}
+          />
           <div className="flex-1 text-sm text-ui-fg-base">{toast.message}</div>
           <button
             type="button"

@@ -3,7 +3,18 @@ import { Modules } from "@medusajs/framework/utils"
 import { runCoreWorkflow } from "./utils/core-workflow"
 import { isPayPalProviderId, PAYPAL_PROVIDER_IDS } from "./utils/provider-ids"
 
+/**
+ * Core webhook processing shared by the async subscriber and the retry cron.
+ *
+ * Given a verified, persisted PayPal event, this resolves the cart's PayPal
+ * payment session, applies the event's status transition (guarded by
+ * `ALLOWED_TRANSITIONS`), merges capture/refund identifiers onto the session,
+ * and — for settled captures — completes a cart the buyer's browser never
+ * finalized. Everything here is pure or container-driven so it can be
+ * unit-tested without an HTTP layer.
+ */
 
+/** PayPal event type → Medusa payment-session status it should produce. */
 export const EVENT_STATUS_MAP: Record<
   string,
   "authorized" | "captured" | "canceled" | "error"
@@ -23,7 +34,6 @@ export const EVENT_STATUS_MAP: Record<
   "PAYMENT.REFUND.DENIED": "error",
 }
 
-
 const ALLOWED_TRANSITIONS: Record<string, Set<string>> = {
   pending: new Set(["authorized", "captured", "canceled", "error"]),
   authorized: new Set(["captured", "canceled", "error"]),
@@ -32,11 +42,15 @@ const ALLOWED_TRANSITIONS: Record<string, Set<string>> = {
   error: new Set(["authorized", "captured", "canceled"]),
 }
 
+/**
+ * Whether a session may move from `from` to `to`. Out-of-order or replayed
+ * webhooks must never regress a session (e.g. captured → authorized).
+ */
 export function isTransitionAllowed(from: string, to: string): boolean {
   return ALLOWED_TRANSITIONS[from]?.has(to) ?? false
 }
 
-
+/** Event families this plugin handles; anything else is recorded as ignored. */
 export const SUPPORTED_EVENT_PREFIXES = [
   "PAYMENT.CAPTURE.",
   "CHECKOUT.ORDER.",
@@ -44,10 +58,10 @@ export const SUPPORTED_EVENT_PREFIXES = [
   "PAYMENT.REFUND.",
 ]
 
+/** True for event types under one of `SUPPORTED_EVENT_PREFIXES`. */
 export function isAllowedEventType(eventType: string): boolean {
   return SUPPORTED_EVENT_PREFIXES.some((prefix) => eventType.startsWith(prefix))
 }
-
 
 const NON_RETRYABLE_PATTERNS = [
   "payment collection not found",
@@ -57,17 +71,25 @@ const NON_RETRYABLE_PATTERNS = [
   "no payment collection",
 ]
 
+/**
+ * Whether a processing failure is worth retrying. Missing carts/sessions are
+ * permanent and go straight to the dead-letter queue; everything else (DB or
+ * PayPal hiccups) is scheduled for retry.
+ */
 export function isRetryableError(error: unknown): boolean {
   const message = String(
-    error instanceof Error ? error.message : error ?? ""
+    error instanceof Error ? error.message : (error ?? "")
   ).toLowerCase()
   return !NON_RETRYABLE_PATTERNS.some((p) => message.includes(p))
 }
 
-
+/** Backoff (in minutes) applied after the 1st, 2nd, … failed attempt. */
 const RETRY_SCHEDULE_MINUTES = [2, 10, 30, 60, 120]
+
+/** Initial attempt plus one retry per entry in the schedule. */
 export const MAX_WEBHOOK_ATTEMPTS = RETRY_SCHEDULE_MINUTES.length + 1
 
+/** When to retry after `attemptCount` failures, or null once exhausted. */
 export function computeNextRetryAt(attemptCount: number): Date | null {
   const idx = attemptCount - 1
   const delayMinutes = RETRY_SCHEDULE_MINUTES[idx]
@@ -75,8 +97,13 @@ export function computeNextRetryAt(attemptCount: number): Date | null {
   return new Date(Date.now() + delayMinutes * 60 * 1000)
 }
 
-
-export function normalizeResource(payload: Record<string, any>): Record<string, any> {
+/**
+ * The event's `resource` object. PayPal occasionally delivers it as a JSON
+ * string; anything unparseable yields `{}` so downstream lookups stay safe.
+ */
+export function normalizeResource(
+  payload: Record<string, any>
+): Record<string, any> {
   const resource = payload?.resource
   if (!resource) return {}
   if (typeof resource === "string") {
@@ -89,7 +116,10 @@ export function normalizeResource(payload: Record<string, any>): Record<string, 
   return resource as Record<string, any>
 }
 
-export function normalizeEventVersion(payload: Record<string, any>): string | null {
+/** Event/resource version with any leading "v" stripped, or null. */
+export function normalizeEventVersion(
+  payload: Record<string, any>
+): string | null {
   const raw =
     payload?.event_version ??
     payload?.resource_version ??
@@ -99,7 +129,6 @@ export function normalizeEventVersion(payload: Record<string, any>): string | nu
   if (!raw) return null
   return String(raw).trim().replace(/^v/i, "")
 }
-
 
 /** Pull the capture id out of a refund resource's "up" HATEOAS link. */
 export function extractCaptureIdFromLinks(
@@ -114,6 +143,7 @@ export function extractCaptureIdFromLinks(
   return null
 }
 
+/** PayPal + Medusa identifiers pulled from a webhook resource. */
 export interface ExtractedIdentifiers {
   orderId: string | null
   captureId: string | null
@@ -121,6 +151,11 @@ export interface ExtractedIdentifiers {
   cartId: string | null
 }
 
+/**
+ * Pull order / capture / refund ids and the cart id (`custom_id`) out of a
+ * webhook resource. The shape differs per event family, and some
+ * PAYMENT.CAPTURE.* events actually carry a refund resource — see inline.
+ */
 export function extractIdentifiers(
   resource: Record<string, any>,
   eventType: string
@@ -180,7 +215,6 @@ export function extractIdentifiers(
   return { orderId, captureId, refundId, cartId }
 }
 
-
 interface ResolvedSession {
   sessionId: string
   sessionData: Record<string, any>
@@ -201,7 +235,10 @@ async function findPayPalSession(
       { take: 1 }
     )
   } catch (e: any) {
-    throw new Error(`payment collection not found for cart ${cartId}: ${e?.message}`)
+    throw new Error(
+      `payment collection not found for cart ${cartId}: ${e?.message}`,
+      { cause: e }
+    )
   }
 
   const collection = collections?.[0]
@@ -209,9 +246,12 @@ async function findPayPalSession(
     throw new Error(`payment collection not found for cart ${cartId}`)
   }
 
-  const sessions = await paymentModule.listPaymentSessions({
-    payment_collection_id: collection.id,
-  }, { take: 50 })
+  const sessions = await paymentModule.listPaymentSessions(
+    {
+      payment_collection_id: collection.id,
+    },
+    { take: 50 }
+  )
 
   const paypalSession = (sessions || [])
     .filter((s: any) => isPayPalProviderId(s.provider_id))
@@ -234,7 +274,6 @@ async function findPayPalSession(
     collectionId: collection.id,
   }
 }
-
 
 function mergeRefunds(existing: any[], incoming: any[]): any[] {
   const seen = new Set<string>()
@@ -265,7 +304,10 @@ async function applyStatusToSession(
     return
   }
 
-  const existingPaypal = (resolved.sessionData.paypal || {}) as Record<string, any>
+  const existingPaypal = (resolved.sessionData.paypal || {}) as Record<
+    string,
+    any
+  >
   const existingRefunds = Array.isArray(existingPaypal.refunds)
     ? existingPaypal.refunds
     : []
@@ -297,7 +339,6 @@ async function applyStatusToSession(
     },
   })
 }
-
 
 /**
  * True when a refund resource demonstrably covers less than the captured
@@ -345,7 +386,9 @@ export function isPartialRefund(
 export function isWebhookCartCompletionEnabled(
   envValue: string | undefined = process.env.PAYPAL_WEBHOOK_COMPLETE_CART
 ): boolean {
-  const v = String(envValue ?? "").trim().toLowerCase()
+  const v = String(envValue ?? "")
+    .trim()
+    .toLowerCase()
   return !(v === "false" || v === "0" || v === "off" || v === "no")
 }
 
@@ -388,17 +431,24 @@ async function completeCartIfPending(
     return true
   } catch (e: unknown) {
     const recheck = await query
-      .graph({ entity: "cart", fields: ["id", "completed_at"], filters: { id: cartId } })
+      .graph({
+        entity: "cart",
+        fields: ["id", "completed_at"],
+        filters: { id: cartId },
+      })
       .catch(() => ({ data: [] as any[] }))
     if (recheck?.data?.[0]?.completed_at) {
       // The storefront (or a concurrent webhook) won the race — that's success.
       return false
     }
     const msg = e instanceof Error ? e.message : String(e)
-    throw new Error(`webhook cart completion failed for ${cartId}: ${msg}`)
+    throw new Error(`webhook cart completion failed for ${cartId}: ${msg}`, {
+      cause: e,
+    })
   }
 }
 
+/** Outcome of `processPayPalWebhookEvent`, mainly for logging/metrics. */
 export interface ProcessResult {
   orderId: string | null
   captureId: string | null
@@ -408,6 +458,13 @@ export interface ProcessResult {
   cartCompleted: boolean
 }
 
+/**
+ * Apply one verified PayPal webhook event to the matching payment session.
+ *
+ * Throws on failures the caller should retry (see `isRetryableError`);
+ * returns normally — with `sessionUpdated: false` — for events that carry no
+ * status mapping or whose cart cannot be resolved.
+ */
 export async function processPayPalWebhookEvent(
   container: MedusaContainer,
   input: {
@@ -416,10 +473,12 @@ export async function processPayPalWebhookEvent(
   }
 ): Promise<ProcessResult> {
   const resource = normalizeResource(input.payload)
-  const { orderId, captureId, refundId, cartId: rawCartId } = extractIdentifiers(
-    resource,
-    input.eventType
-  )
+  const {
+    orderId,
+    captureId,
+    refundId,
+    cartId: rawCartId,
+  } = extractIdentifiers(resource, input.eventType)
 
   const refundReason =
     String(
@@ -454,14 +513,21 @@ export async function processPayPalWebhookEvent(
       for (let page = 0; page < MAX_PAGES && !matchedSession; page++) {
         const sessions = await paymentModule.listPaymentSessions(
           { provider_id: [...PAYPAL_PROVIDER_IDS] },
-          { take: PAGE_SIZE, skip: page * PAGE_SIZE, order: { created_at: "DESC" } }
+          {
+            take: PAGE_SIZE,
+            skip: page * PAGE_SIZE,
+            order: { created_at: "DESC" },
+          }
         )
         if (!sessions || sessions.length === 0) break
         totalScanned += sessions.length
         matchedSession =
           sessions.find((s: Record<string, unknown>) => {
             const pp =
-              (((s.data || {}) as Record<string, unknown>).paypal as Record<string, unknown>) || {}
+              (((s.data || {}) as Record<string, unknown>).paypal as Record<
+                string,
+                unknown
+              >) || {}
             if (orderId && pp.order_id === orderId) return true
             if (captureId && pp.capture_id === captureId) return true
             return false
@@ -470,10 +536,18 @@ export async function processPayPalWebhookEvent(
       }
 
       if (!matchedSession && totalScanned >= MAX_PAGES * PAGE_SIZE) {
+        // The matching session may exist beyond the scan window. Throwing a
+        // retryable error keeps the event in the retry queue (and eventually
+        // the dead-letter queue, which is observable) instead of silently
+        // dropping a money-state change.
         console.warn(
-          `[PayPal] webhook: cartId fallback scan hit limit (${totalScanned} sessions). ` +
-          `Event ${input.eventType} may be lost. Ensure custom_id is set on PayPal orders.`,
+          `[PayPal] webhook: cartId fallback scan hit limit (${totalScanned} sessions) ` +
+            `for ${input.eventType}; scheduling retry. Ensure custom_id is set on PayPal orders.`,
           { orderId, captureId }
+        )
+        throw new Error(
+          `cartId fallback scan limit reached (${totalScanned} sessions) without a match for ` +
+            `order_id=${orderId ?? ""} capture_id=${captureId ?? ""} — will retry`
         )
       }
 
@@ -485,10 +559,15 @@ export async function processPayPalWebhookEvent(
         cartId = String(colls?.[0]?.cart_id || "").trim() || null
       }
     } catch (e: unknown) {
+      // Lookup infrastructure failures (module resolution, DB) and the
+      // scan-limit case above are transient — rethrow so the event is retried
+      // instead of being processed without a cart and dead-lettered as
+      // "cart not found".
       console.warn(
         `[PayPal] webhook: cartId fallback lookup failed for ${input.eventType}:`,
         e instanceof Error ? e.message : e
       )
+      throw e
     }
   }
 
@@ -537,7 +616,8 @@ export async function processPayPalWebhookEvent(
 
       await applyStatusToSession(container, resolved, effectiveStatus, {
         order_id: orderId ?? undefined,
-        capture_id: captureId ?? resolved.sessionData.paypal?.capture_id ?? undefined,
+        capture_id:
+          captureId ?? resolved.sessionData.paypal?.capture_id ?? undefined,
         refund_id: refundId ?? undefined,
         refund_status: refundId ? resource?.status : undefined,
         refund_reason: refundReason,
@@ -566,7 +646,11 @@ export async function processPayPalWebhookEvent(
     isCartCompletingEventType(input.eventType) &&
     isWebhookCartCompletionEnabled()
   ) {
-    cartCompleted = await completeCartIfPending(container, cartId, input.eventType)
+    cartCompleted = await completeCartIfPending(
+      container,
+      cartId,
+      input.eventType
+    )
   }
 
   return { orderId, captureId, refundId, cartId, sessionUpdated, cartCompleted }

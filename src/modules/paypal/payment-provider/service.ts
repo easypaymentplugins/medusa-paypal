@@ -2,8 +2,6 @@ import { MedusaError } from "@medusajs/framework/utils"
 import type {
   AuthorizePaymentInput,
   AuthorizePaymentOutput,
-  CapturePaymentInput,
-  CapturePaymentOutput,
   CancelPaymentInput,
   CancelPaymentOutput,
   GetPaymentStatusInput,
@@ -17,45 +15,47 @@ import type {
   UpdatePaymentInput,
   UpdatePaymentOutput,
 } from "@medusajs/framework/types"
-import { formatAmountForPayPal, toAmountNumber } from "../utils/amounts"
+import { formatAmountForPayPal } from "../utils/amounts"
 import {
   assertPayPalCurrencySupported,
   normalizeCurrencyCode,
 } from "../utils/currencies"
 import { PAYPAL_PARTNER_ATTRIBUTION_ID } from "../utils/partner"
-import { paypalFetch, paypalFetchWithRetry } from "../utils/paypal-fetch"
-import {
-  extractCaptureStatus,
-  isCaptureCompleted,
-  isRefundFailureStatus,
-} from "./status-utils"
+import { paypalFetchWithRetry } from "../utils/paypal-fetch"
+import { isRefundFailureStatus } from "./status-utils"
 import { PayPalProviderBase } from "./base-provider"
 
+/**
+ * PayPal wallet (Smart Buttons) payment provider — `pp_paypal_paypal`.
+ *
+ * The storefront creates and approves the PayPal order through the
+ * `/store/paypal/create-order` + `/store/paypal/capture-order` routes; this
+ * provider then authorizes/captures/refunds/cancels against the order id
+ * stored on the payment session.
+ */
 class PayPalPaymentProvider extends PayPalProviderBase {
   static identifier = "paypal"
 
   protected readonly sessionPrefix = "pp"
   protected readonly idempotencyPrefix = "pp"
 
-  async initiatePayment(input: InitiatePaymentInput): Promise<InitiatePaymentOutput> {
-    const providerId = (input.data as Record<string, any> | undefined)?.provider_id
+  async initiatePayment(
+    input: InitiatePaymentInput
+  ): Promise<InitiatePaymentOutput> {
+    const providerId = (input.data as Record<string, any> | undefined)
+      ?.provider_id
     try {
-      const currencyOverride = await this.resolveCurrencyOverride()
+      const currencyConfig = await this.resolveCurrencyConfig()
       const currencyCode = normalizeCurrencyCode(
-        input.currency_code || currencyOverride || "EUR"
+        input.currency_code || currencyConfig.fallback
       )
       assertPayPalCurrencySupported({
         currencyCode,
-        paypalCurrencyOverride: currencyOverride,
+        paypalCurrencyOverride: currencyConfig.override,
       })
       return {
         id: this.generateSessionId(),
-        data: {
-          ...(input.data || {}),
-          ...(providerId ? { provider_id: providerId } : {}),
-          amount: input.amount,
-          currency_code: currencyCode,
-        },
+        data: this.buildInitialSessionData(input, currencyCode),
       }
     } catch (error) {
       await this.recordFailure("initiate_failed", {
@@ -63,22 +63,22 @@ class PayPalPaymentProvider extends PayPalProviderBase {
         currency_code: input.currency_code,
         amount: input.amount,
         provider_id: providerId,
-        data: input.data ?? null,
       })
       throw error
     }
   }
 
   async updatePayment(input: UpdatePaymentInput): Promise<UpdatePaymentOutput> {
-    const currencyOverride = await this.resolveCurrencyOverride()
+    const currencyConfig = await this.resolveCurrencyConfig()
     const currencyCode = normalizeCurrencyCode(
-      input.currency_code || currencyOverride || "EUR"
+      input.currency_code || currencyConfig.fallback
     )
     assertPayPalCurrencySupported({
       currencyCode,
-      paypalCurrencyOverride: currencyOverride,
+      paypalCurrencyOverride: currencyConfig.override,
     })
-    const providerId = (input.data as Record<string, any> | undefined)?.provider_id
+    const providerId = (input.data as Record<string, any> | undefined)
+      ?.provider_id
     return {
       data: {
         ...(input.data || {}),
@@ -96,118 +96,66 @@ class PayPalPaymentProvider extends PayPalProviderBase {
     const { data } = await this.normalizePaymentData(input)
     const existingPayPal = (data.paypal || {}) as Record<string, any>
 
-    // Session already carries a settled capture: trust it without a network
-    // round-trip. The stored capture object is only written after a COMPLETED
-    // gate (capture-order route / capturePayment), but re-verify its status
-    // here so a PENDING/DECLINED capture patched in by a webhook is never
-    // booked as captured money.
-    const storedCaptureStatus = extractCaptureStatus(existingPayPal.capture)
-    if (storedCaptureStatus === "COMPLETED") {
-      console.info("[PayPal] authorizePayment: session already captured (COMPLETED)")
-      return {
-        status: "captured",
-        data: {
-          ...(input.data || {}),
-          captured_at: (data as any).captured_at || new Date().toISOString(),
-        },
-      }
-    }
-
+    // Never decide from stored session state alone: the outcome always comes
+    // from the live PayPal order, checked against this session's cart, amount
+    // and currency.
     const orderId = String(existingPayPal.order_id || data.order_id || "")
     if (orderId) {
+      let order: any
       try {
-        console.info("[PayPal] authorizePayment: fetching live order status for", orderId)
-        const order = await this.getOrderDetails(orderId)
-        const capture = order?.purchase_units?.[0]?.payments?.captures?.[0]
-        const authorization = order?.purchase_units?.[0]?.payments?.authorizations?.[0]
+        console.info(
+          "[PayPal] authorizePayment: fetching live order status for",
+          orderId
+        )
+        order = await this.getOrderDetails(orderId)
+      } catch (e: any) {
+        // Fail closed: a transient lookup error only means the buyer retries.
+        // Falling back to the session's own record let stored (and formerly
+        // client-supplied) data mark an order captured.
+        console.warn(
+          "[PayPal] authorizePayment: order lookup failed:",
+          e?.message
+        )
+        throw new MedusaError(
+          MedusaError.Types.UNEXPECTED_STATE,
+          "Could not verify the PayPal payment right now. Please try again."
+        )
+      }
+      await this.assertOrderMatchesSession(order, input)
 
-        // Derive the returned status from what actually happened at PayPal —
-        // NOT from the mere presence of a capture/authorization id and NOT
-        // from the merchant's configured paymentAction. A PENDING capture
-        // (eCheck / pending review) must not be booked as captured, and a
-        // DENIED/DECLINED one must fail the authorization outright.
-        if (capture?.id) {
-          const captureStatus = this.mapCaptureStatus(capture?.status)
-          if (captureStatus === "captured") {
-            return {
-              status: "captured",
-              data: {
-                ...(input.data || {}),
-                paypal: {
-                  ...existingPayPal,
-                  order_id: orderId,
-                  order,
-                  authorization_id: authorization?.id || existingPayPal.authorization_id,
-                  capture_id: capture.id,
-                  capture,
-                },
-                captured_at: new Date().toISOString(),
+      const capture = order?.purchase_units?.[0]?.payments?.captures?.[0]
+      const authorization =
+        order?.purchase_units?.[0]?.payments?.authorizations?.[0]
+
+      // Derive the returned status from what actually happened at PayPal —
+      // NOT from the mere presence of a capture/authorization id and NOT
+      // from the merchant's configured paymentAction. A PENDING capture
+      // (eCheck / pending review) must not be booked as captured, and a
+      // DENIED/DECLINED one must fail the authorization outright.
+      if (capture?.id) {
+        const captureStatus = this.mapCaptureStatus(capture?.status)
+        if (captureStatus === "captured") {
+          return {
+            status: "captured",
+            data: {
+              ...(input.data || {}),
+              paypal: {
+                ...existingPayPal,
+                order_id: orderId,
+                order,
+                authorization_id:
+                  authorization?.id || existingPayPal.authorization_id,
+                capture_id: capture.id,
+                capture,
               },
-            }
-          }
-          if (captureStatus === "pending") {
-            // Funds are in flight (eCheck etc.): place the order as authorized
-            // so checkout completes, but never mark it captured — the
-            // CAPTURE.COMPLETED webhook settles it later.
-            return {
-              status: "authorized",
-              data: {
-                ...(input.data || {}),
-                paypal: {
-                  ...existingPayPal,
-                  order_id: orderId,
-                  order,
-                  capture_id: capture.id,
-                },
-                authorized_at: new Date().toISOString(),
-              },
-            }
-          }
-          if (captureStatus === "error" || captureStatus === "canceled") {
-            return {
-              status: "error",
-              data: {
-                ...(input.data || {}),
-                paypal: { ...existingPayPal, order_id: orderId, order },
-              },
-            }
+              captured_at: new Date().toISOString(),
+            },
           }
         }
-
-        if (authorization?.id) {
-          const authStatus = this.mapAuthorizationStatus(authorization?.status)
-          if (authStatus === "authorized") {
-            return {
-              status: "authorized",
-              data: {
-                ...(input.data || {}),
-                paypal: {
-                  ...existingPayPal,
-                  order_id: orderId,
-                  order,
-                  authorization_id: authorization.id,
-                },
-                authorized_at: new Date().toISOString(),
-              },
-            }
-          }
-          if (authStatus === "error" || authStatus === "canceled") {
-            return {
-              status: "error",
-              data: {
-                ...(input.data || {}),
-                paypal: { ...existingPayPal, order_id: orderId, order },
-              },
-            }
-          }
-        }
-
-        // Only a buyer-APPROVED order counts as authorized. CREATED/SAVED
-        // means the buyer never approved the payment — treating those as
-        // authorized would let a cart complete with no funds authorized at
-        // PayPal at all.
-        if (String(order?.status || "").toUpperCase() === "APPROVED") {
-          console.info("[PayPal] authorizePayment: order approved, marking authorized")
+        if (captureStatus === "pending") {
+          // Funds are in flight (eCheck etc.): place the order as authorized
+          // so checkout completes, but never mark it captured — the
+          // CAPTURE.COMPLETED webhook settles it later.
           return {
             status: "authorized",
             data: {
@@ -216,37 +164,70 @@ class PayPalPaymentProvider extends PayPalProviderBase {
                 ...existingPayPal,
                 order_id: orderId,
                 order,
+                capture_id: capture.id,
               },
               authorized_at: new Date().toISOString(),
             },
           }
         }
-      } catch (e: any) {
-        console.warn("[PayPal] authorizePayment: order lookup failed:", e?.message)
-        // Fall back to the session's own record when PayPal is unreachable so a
-        // transient lookup error doesn't fail a checkout that already has a
-        // real authorization/capture behind it. `captured_at` is only ever
-        // stamped after a COMPLETED gate; a bare capture_id (e.g. patched in by
-        // a webhook) or authorization id maps to "authorized" — the order is
-        // placed without claiming settled funds.
-        if ((data as any).captured_at) {
+        if (captureStatus === "error" || captureStatus === "canceled") {
           return {
-            status: "captured",
-            data: { ...(input.data || {}), captured_at: (data as any).captured_at },
+            status: "error",
+            data: {
+              ...(input.data || {}),
+              paypal: { ...existingPayPal, order_id: orderId, order },
+            },
           }
         }
-        if (
-          existingPayPal.capture_id ||
-          existingPayPal.authorization_id ||
-          (data as any).authorized_at
-        ) {
+      }
+
+      if (authorization?.id) {
+        const authStatus = this.mapAuthorizationStatus(authorization?.status)
+        if (authStatus === "authorized") {
           return {
             status: "authorized",
             data: {
               ...(input.data || {}),
-              authorized_at: (data as any).authorized_at || new Date().toISOString(),
+              paypal: {
+                ...existingPayPal,
+                order_id: orderId,
+                order,
+                authorization_id: authorization.id,
+              },
+              authorized_at: new Date().toISOString(),
             },
           }
+        }
+        if (authStatus === "error" || authStatus === "canceled") {
+          return {
+            status: "error",
+            data: {
+              ...(input.data || {}),
+              paypal: { ...existingPayPal, order_id: orderId, order },
+            },
+          }
+        }
+      }
+
+      // Only a buyer-APPROVED order counts as authorized. CREATED/SAVED
+      // means the buyer never approved the payment — treating those as
+      // authorized would let a cart complete with no funds authorized at
+      // PayPal at all.
+      if (String(order?.status || "").toUpperCase() === "APPROVED") {
+        console.info(
+          "[PayPal] authorizePayment: order approved, marking authorized"
+        )
+        return {
+          status: "authorized",
+          data: {
+            ...(input.data || {}),
+            paypal: {
+              ...existingPayPal,
+              order_id: orderId,
+              order,
+            },
+            authorized_at: new Date().toISOString(),
+          },
         }
       }
     }
@@ -268,7 +249,9 @@ class PayPalPaymentProvider extends PayPalProviderBase {
     )
   }
 
-  async retrievePayment(input: RetrievePaymentInput): Promise<RetrievePaymentOutput> {
+  async retrievePayment(
+    input: RetrievePaymentInput
+  ): Promise<RetrievePaymentOutput> {
     const data = (input.data || {}) as Record<string, any>
     const paypalData = (data.paypal || {}) as Record<string, any>
     const orderId = String(paypalData.order_id || data.order_id || "")
@@ -278,7 +261,8 @@ class PayPalPaymentProvider extends PayPalProviderBase {
 
     const order = await this.getOrderDetails(orderId)
     const capture = order?.purchase_units?.[0]?.payments?.captures?.[0]
-    const authorization = order?.purchase_units?.[0]?.payments?.authorizations?.[0]
+    const authorization =
+      order?.purchase_units?.[0]?.payments?.authorizations?.[0]
 
     return {
       data: {
@@ -293,7 +277,9 @@ class PayPalPaymentProvider extends PayPalProviderBase {
     }
   }
 
-  async getPaymentStatus(input: GetPaymentStatusInput): Promise<GetPaymentStatusOutput> {
+  async getPaymentStatus(
+    input: GetPaymentStatusInput
+  ): Promise<GetPaymentStatusOutput> {
     const data = (input.data || {}) as Record<string, any>
     const paypalData = (data.paypal || {}) as Record<string, any>
     const orderId = String(paypalData.order_id || data.order_id || "")
@@ -304,7 +290,8 @@ class PayPalPaymentProvider extends PayPalProviderBase {
     try {
       const order = await this.getOrderDetails(orderId)
       const capture = order?.purchase_units?.[0]?.payments?.captures?.[0]
-      const authorization = order?.purchase_units?.[0]?.payments?.authorizations?.[0]
+      const authorization =
+        order?.purchase_units?.[0]?.payments?.authorizations?.[0]
       const mappedStatus =
         this.mapCaptureStatus(capture?.status) ||
         this.mapAuthorizationStatus(authorization?.status) ||
@@ -333,218 +320,6 @@ class PayPalPaymentProvider extends PayPalProviderBase {
     }
   }
 
-  async capturePayment(input: CapturePaymentInput): Promise<CapturePaymentOutput> {
-    const data = (input.data || {}) as Record<string, any>
-    const paypalData = (data.paypal || {}) as Record<string, any>
-    const orderId = String(paypalData.order_id || data.order_id || "")
-    let authorizationId = String(
-      paypalData.authorization_id || data.authorization_id || ""
-    )
-    if (!orderId) {
-      throw new Error("PayPal order_id is required to capture payment")
-    }
-
-    if (paypalData.capture_id || paypalData.capture) {
-      return {
-        data: {
-          ...(input.data || {}),
-          paypal: {
-            ...((input.data || {}).paypal as Record<string, unknown>),
-            capture_id: paypalData.capture_id,
-            capture: paypalData.capture,
-          },
-          captured_at: new Date().toISOString(),
-        },
-      }
-    }
-
-    const { amount: sessionAmount, currencyCode } = await this.normalizePaymentData(input)
-    // The requested (possibly partial) capture amount lives on the Medusa
-    // capture row, not in the provider input — resolve it so partial captures
-    // don't charge the full session total.
-    const amount = await this.resolveRequestedCaptureAmount(input, sessionAmount)
-    // Include the amount in the idempotency suffix: PayPal deduplicates by
-    // PayPal-Request-Id, so two sequential partial captures of the same order
-    // that share an upstream idempotency_key would otherwise collide and the
-    // second capture would silently return the first one's result.
-    const requestId = this.getIdempotencyKey(input, `capture-${orderId}-${amount}`)
-    let debugId: string | null = null
-
-    try {
-      const { accessToken, base } = await this.getPayPalAccessToken()
-      const order = await this.getOrderDetails(orderId).catch(() => null)
-      const existingCapture = order?.purchase_units?.[0]?.payments?.captures?.[0]
-      if (existingCapture?.id && isCaptureCompleted(existingCapture)) {
-        return {
-          data: {
-            ...(input.data || {}),
-            paypal: {
-              ...((input.data || {}).paypal as Record<string, unknown>),
-              capture_id: existingCapture.id,
-              capture: existingCapture,
-            },
-            captured_at: new Date().toISOString(),
-          },
-        }
-      }
-
-      const resolvedIntent = String(
-        order?.intent || paypalData.order?.intent || data.intent || ""
-      ).toUpperCase()
-
-      if (!authorizationId && resolvedIntent === "AUTHORIZE") {
-        const authorizeResp = await paypalFetch(
-          `${base}/v2/checkout/orders/${encodeURIComponent(orderId)}/authorize`,
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${accessToken}`,
-              "Content-Type": "application/json",
-              "PayPal-Request-Id": `${requestId}-auth`,
-              "PayPal-Partner-Attribution-Id": PAYPAL_PARTNER_ATTRIBUTION_ID,
-            },
-          }
-        )
-        const authorizeText = await authorizeResp.text()
-        debugId = authorizeResp.headers.get("paypal-debug-id")
-        if (!authorizeResp.ok) {
-          throw new Error(
-            `PayPal authorize order error (${authorizeResp.status}): ${authorizeText}${
-              debugId ? ` debug_id=${debugId}` : ""
-            }`
-          )
-        }
-        const authorization = JSON.parse(authorizeText)
-        authorizationId =
-          authorization?.purchase_units?.[0]?.payments?.authorizations?.[0]?.id
-      }
-
-      const isFinalCapture =
-        paypalData.is_final_capture ??
-        data.is_final_capture ??
-        data.final_capture ??
-        undefined
-      const captureValue = amount > 0
-        ? formatAmountForPayPal(amount, currencyCode || "EUR")
-        : null
-
-      // `amount` and `is_final_capture` are only valid on the authorizations
-      // capture endpoint. The orders capture endpoint always captures the FULL
-      // order and silently ignores an `amount` body — so sending a partial
-      // amount there would over-capture while we record the (smaller) requested
-      // value. Route partial captures to the authorization, and fail closed if a
-      // partial capture is attempted against a capture-intent order.
-      let capturePayload: Record<string, unknown>
-      let captureUrl: string
-      if (authorizationId) {
-        captureUrl = `${base}/v2/payments/authorizations/${encodeURIComponent(authorizationId)}/capture`
-        capturePayload = {
-          ...(captureValue
-            ? { amount: { currency_code: currencyCode || "EUR", value: captureValue } }
-            : {}),
-          ...(typeof isFinalCapture === "boolean" ? { is_final_capture: isFinalCapture } : {}),
-        }
-      } else {
-        captureUrl = `${base}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`
-        capturePayload = {}
-        const orderTotal = order?.purchase_units?.[0]?.amount?.value
-        if (captureValue && orderTotal && captureValue !== String(orderTotal)) {
-          throw new Error(
-            `PayPal partial capture (${captureValue} ${currencyCode || "EUR"}) is not supported for ` +
-              `capture-intent orders (order total ${orderTotal}). Create the order with intent ` +
-              `AUTHORIZE to capture a partial amount.`
-          )
-        }
-      }
-
-      // Retry transient 5xx/429/timeout: the PayPal-Request-Id makes the
-      // capture idempotent, so a retry after a network blip re-uses the same
-      // capture instead of double-charging.
-      const ppResp = await paypalFetchWithRetry(captureUrl, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          "Content-Type": "application/json",
-          "PayPal-Request-Id": requestId,
-          "PayPal-Partner-Attribution-Id": PAYPAL_PARTNER_ATTRIBUTION_ID,
-        },
-        body: JSON.stringify(capturePayload),
-      })
-
-      const ppText = await ppResp.text()
-      debugId = ppResp.headers.get("paypal-debug-id")
-      if (!ppResp.ok) {
-        throw new Error(
-          `PayPal capture error (${ppResp.status}): ${ppText}${
-            debugId ? ` debug_id=${debugId}` : ""
-          }`
-        )
-      }
-
-      const capture = JSON.parse(ppText)
-
-      // A 2xx response does NOT mean the funds were captured. PayPal returns 201
-      // for captures that are PENDING (e.g. pending review / eCheck), DECLINED,
-      // or FAILED. Recording any of these as "captured" books money that never
-      // settled, so only a COMPLETED capture is treated as success.
-      const captureStatus = extractCaptureStatus(capture)
-      if (captureStatus !== "COMPLETED") {
-        throw new Error(
-          `PayPal capture did not complete (status=${captureStatus || "UNKNOWN"}). ` +
-            `The payment was not captured.${debugId ? ` debug_id=${debugId}` : ""}`
-        )
-      }
-
-      const captureId =
-        capture?.id || capture?.purchase_units?.[0]?.payments?.captures?.[0]?.id
-      const existingCaptures = Array.isArray(paypalData.captures) ? paypalData.captures : []
-      const captureEntry = {
-        id: captureId,
-        status: capture?.status,
-        amount: capture?.amount,
-        raw: capture,
-      }
-
-      await this.recordSuccess("capture_success")
-      await this.recordPaymentEvent("capture", {
-        order_id: orderId,
-        capture_id: captureId,
-        authorization_id: authorizationId || undefined,
-        amount,
-        currency_code: currencyCode,
-        request_id: requestId,
-      })
-
-      return {
-        data: {
-          ...(input.data || {}),
-          paypal: {
-            ...((input.data || {}).paypal as Record<string, unknown>),
-            order_id: orderId,
-            capture_id: captureId,
-            capture,
-            authorization_id: authorizationId || paypalData.authorization_id,
-            captures: [...existingCaptures, captureEntry],
-          },
-          captured_at: new Date().toISOString(),
-        },
-      }
-    } catch (error: any) {
-      await this.recordFailure("capture_failed", {
-        order_id: orderId,
-        request_id: requestId,
-        debug_id: debugId,
-        message: error?.message,
-      })
-      throw error instanceof MedusaError
-        ? error
-        : new MedusaError(
-            MedusaError.Types.INVALID_DATA,
-            error?.message || "PayPal capture failed."
-          )
-    }
-  }
-
   async refundPayment(input: RefundPaymentInput): Promise<RefundPaymentOutput> {
     const data = (input.data || {}) as Record<string, any>
     const paypalData = (data.paypal || {}) as Record<string, any>
@@ -553,7 +328,10 @@ class PayPalPaymentProvider extends PayPalProviderBase {
       paypalData.refund_reason || data.refund_reason || data.reason || ""
     ).trim()
     const refundReasonCode = String(
-      paypalData.refund_reason_code || data.refund_reason_code || data.reason_code || ""
+      paypalData.refund_reason_code ||
+        data.refund_reason_code ||
+        data.reason_code ||
+        ""
     ).trim()
     if (!captureId) {
       throw new MedusaError(
@@ -563,9 +341,10 @@ class PayPalPaymentProvider extends PayPalProviderBase {
     }
 
     // Medusa passes the refund amount as a BigNumberInput (BigNumber instance or
-    // serialized { value, precision }); coerce it to a number so partial refunds
-    // send the correct value instead of silently refunding the full capture.
-    const refundAmount = toAmountNumber(input.amount)
+    // serialized { value, precision }). resolveRefundAmount coerces and
+    // validates it: a missing/zero/NaN amount throws instead of falling
+    // through to an empty PayPal payload, which would refund the FULL capture.
+    const refundAmount = this.resolveRefundAmount(input)
 
     // Include the amount in the idempotency suffix so two sequential partial
     // refunds of the same capture are not deduplicated by PayPal into one.
@@ -574,28 +353,25 @@ class PayPalPaymentProvider extends PayPalProviderBase {
       `refund-${captureId}-${refundAmount}`
     )
 
-    const currencyOverride = await this.resolveCurrencyOverride()
+    const currencyConfig = await this.resolveCurrencyConfig()
     const currencyCode = normalizeCurrencyCode(
-      data.currency_code || currencyOverride || "EUR"
+      data.currency_code || currencyConfig.fallback
     )
 
-    const refundValue = refundAmount > 0
-      ? formatAmountForPayPal(refundAmount, currencyCode)
-      : null
+    const refundValue = formatAmountForPayPal(refundAmount, currencyCode)
 
     let debugId: string | null = null
 
     try {
       const { accessToken, base } = await this.getPayPalAccessToken()
-      const refundPayload: Record<string, any> =
-        refundValue
-          ? {
-              amount: {
-                currency_code: currencyCode || "EUR",
-                value: refundValue,
-              },
-            }
-          : {}
+      // Always send an explicit amount — an empty body means "refund
+      // everything remaining" to PayPal and must never be reachable.
+      const refundPayload: Record<string, any> = {
+        amount: {
+          currency_code: currencyCode || "EUR",
+          value: refundValue,
+        },
+      }
 
       if (refundReason) {
         // PayPal rejects a note_to_payer longer than 255 characters with a 422
@@ -606,16 +382,22 @@ class PayPalPaymentProvider extends PayPalProviderBase {
       // Retry transient 5xx/429/timeout: the PayPal-Request-Id (which includes
       // the refund amount) makes the refund idempotent, so a retry after a
       // network blip re-uses the same refund instead of double-refunding.
-      const ppResp = await paypalFetchWithRetry(`${base}/v2/payments/captures/${encodeURIComponent(captureId)}/refund`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          "Content-Type": "application/json",
-          "PayPal-Request-Id": requestId,
-          "PayPal-Partner-Attribution-Id": PAYPAL_PARTNER_ATTRIBUTION_ID,
-        },
-        body: JSON.stringify(refundPayload),
-      })
+      const ppResp = await paypalFetchWithRetry(
+        `${base}/v2/payments/captures/${encodeURIComponent(captureId)}/refund`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json",
+            // Full refund resource (amount, status, …) instead of the
+            // id/status/links stub, so the stored refund entry is usable.
+            Prefer: "return=representation",
+            "PayPal-Request-Id": requestId,
+            "PayPal-Partner-Attribution-Id": PAYPAL_PARTNER_ATTRIBUTION_ID,
+          },
+          body: JSON.stringify(refundPayload),
+        }
+      )
 
       const ppText = await ppResp.text()
       debugId = ppResp.headers.get("paypal-debug-id")
@@ -641,7 +423,9 @@ class PayPalPaymentProvider extends PayPalProviderBase {
         )
       }
 
-      const existingRefunds = Array.isArray(paypalData.refunds) ? paypalData.refunds : []
+      const existingRefunds = Array.isArray(paypalData.refunds)
+        ? paypalData.refunds
+        : []
       const refundEntry = {
         id: refund?.id,
         status: refund?.status,
@@ -712,9 +496,12 @@ class PayPalPaymentProvider extends PayPalProviderBase {
 
       if (intent === "AUTHORIZE" && authorizationId) {
         const { accessToken, base } = await this.getPayPalAccessToken()
-        const requestId = this.getIdempotencyKey(input, `void-${authorizationId}`)
+        const requestId = this.getIdempotencyKey(
+          input,
+          `void-${authorizationId}`
+        )
 
-        const resp = await paypalFetch(
+        const resp = await paypalFetchWithRetry(
           `${base}/v2/payments/authorizations/${encodeURIComponent(authorizationId)}/void`,
           {
             method: "POST",
@@ -744,18 +531,24 @@ class PayPalPaymentProvider extends PayPalProviderBase {
         })
       } else if (captureId) {
         const { accessToken, base } = await this.getPayPalAccessToken()
-        const requestId = this.getIdempotencyKey(input, `cancel-refund-${captureId}`)
+        const requestId = this.getIdempotencyKey(
+          input,
+          `cancel-refund-${captureId}`
+        )
 
-        const resp = await paypalFetch(`${base}/v2/payments/captures/${encodeURIComponent(captureId)}/refund`, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            "Content-Type": "application/json",
-            "PayPal-Request-Id": requestId,
-            "PayPal-Partner-Attribution-Id": PAYPAL_PARTNER_ATTRIBUTION_ID,
-          },
-          body: JSON.stringify({}),
-        })
+        const resp = await paypalFetchWithRetry(
+          `${base}/v2/payments/captures/${encodeURIComponent(captureId)}/refund`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              "Content-Type": "application/json",
+              "PayPal-Request-Id": requestId,
+              "PayPal-Partner-Attribution-Id": PAYPAL_PARTNER_ATTRIBUTION_ID,
+            },
+            body: JSON.stringify({}),
+          }
+        )
 
         if (!resp.ok) {
           const text = await resp.text()
@@ -780,7 +573,9 @@ class PayPalPaymentProvider extends PayPalProviderBase {
           )
         }
 
-        const existingRefunds = Array.isArray(paypalData.refunds) ? paypalData.refunds : []
+        const existingRefunds = Array.isArray(paypalData.refunds)
+          ? paypalData.refunds
+          : []
         const refundEntry = {
           id: refund?.id,
           status: refund?.status,
@@ -829,7 +624,6 @@ class PayPalPaymentProvider extends PayPalProviderBase {
       throw error
     }
   }
-
 }
 
 export default PayPalPaymentProvider

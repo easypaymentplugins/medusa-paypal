@@ -40,7 +40,9 @@ describe("PayPalCredentialResolver.recordMetric", () => {
     const bindings = raw.mock.calls[0][1] as any[]
     expect(bindings).toContain("refund_success")
     // metadata is serialized into the bindings for the jsonb merge.
-    expect(bindings.some((b) => typeof b === "string" && b.includes("EUR"))).toBe(true)
+    expect(
+      bindings.some((b) => typeof b === "string" && b.includes("EUR"))
+    ).toBe(true)
   })
 
   it("never throws even if the DB call fails (metrics must not break payments)", async () => {
@@ -51,6 +53,95 @@ describe("PayPalCredentialResolver.recordMetric", () => {
     db.raw = raw
 
     const resolver = new PayPalCredentialResolver(db)
-    await expect(resolver.recordMetric("capture_success")).resolves.toBeUndefined()
+    await expect(
+      resolver.recordMetric("capture_success")
+    ).resolves.toBeUndefined()
+  })
+})
+
+/**
+ * getBookedCaptureTotal must sum the OTHER non-deleted capture rows on the
+ * same payment (Medusa creates the current row before calling the provider).
+ * A broken query would silently return null and switch off the
+ * double-capture protection in capturePayment.
+ */
+describe("PayPalCredentialResolver.getBookedCaptureTotal", () => {
+  const rows = [
+    {
+      id: "capt_cur",
+      payment_id: "pay_1",
+      amount: 30,
+      raw_amount: { value: "30" },
+      deleted_at: null,
+    },
+    {
+      id: "capt_a",
+      payment_id: "pay_1",
+      amount: 20,
+      raw_amount: { value: "20" },
+      deleted_at: null,
+    },
+    {
+      id: "capt_b",
+      payment_id: "pay_1",
+      amount: 5,
+      raw_amount: { value: "5.5" },
+      deleted_at: null,
+    },
+    {
+      id: "capt_gone",
+      payment_id: "pay_1",
+      amount: 99,
+      raw_amount: { value: "99" },
+      deleted_at: "2026-01-01",
+    },
+    {
+      id: "capt_other",
+      payment_id: "pay_2",
+      amount: 70,
+      raw_amount: { value: "70" },
+      deleted_at: null,
+    },
+  ]
+
+  /** Minimal knex-like builder over the in-memory rows. */
+  function fakeDb() {
+    const db: any = (table: string) => {
+      expect(table).toBe("capture")
+      let filtered = [...rows]
+      const q: any = {
+        select: () => q,
+        where: (col: string, val: string) => {
+          filtered = filtered.filter((r: any) => r[col] === val)
+          return q
+        },
+        whereNot: (col: string, val: string) => {
+          filtered = filtered.filter((r: any) => r[col] !== val)
+          return q
+        },
+        whereNull: (col: string) => {
+          filtered = filtered.filter((r: any) => r[col] == null)
+          return q
+        },
+        limit: () => q,
+        then: (resolve: (v: unknown) => void) => resolve(filtered),
+      }
+      return q
+    }
+    return db
+  }
+
+  it("sums the other live captures on the payment, preferring raw_amount", async () => {
+    const resolver = new PayPalCredentialResolver(fakeDb())
+    expect(await resolver.getBookedCaptureTotal("capt_cur")).toBeCloseTo(
+      25.5,
+      6
+    )
+  })
+
+  it("returns null for an unknown capture row", async () => {
+    const resolver = new PayPalCredentialResolver(fakeDb())
+    expect(await resolver.getBookedCaptureTotal("capt_nope")).toBeNull()
+    expect(await resolver.getBookedCaptureTotal("")).toBeNull()
   })
 })

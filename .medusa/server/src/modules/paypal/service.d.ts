@@ -1,3 +1,4 @@
+import { type MerchantStatusReport } from "./utils/merchant-status";
 type Environment = "sandbox" | "live";
 type Status = "disconnected" | "pending" | "pending_credentials" | "connected" | "revoked";
 declare const PayPalModuleService_base: import("@medusajs/framework/utils").MedusaServiceReturnType<import("@medusajs/framework/utils").ModelConfigurationsToConfigTemplate<{
@@ -40,14 +41,29 @@ declare const PayPalModuleService_base: import("@medusajs/framework/utils").Medu
         payload: import("@medusajs/framework/utils").JSONProperty;
     }>, "paypal_webhook_event">;
 }>>;
+/**
+ * Application-container service for the PayPal module.
+ *
+ * Owns the merchant's PayPal connection (partner onboarding, seller
+ * credentials, cached app access token), the plugin settings singleton,
+ * webhook registration/event records, metrics, and audit logging. The payment
+ * providers run in the isolated payment-module container and therefore read
+ * the same tables through `PayPalCredentialResolver` instead of this service.
+ */
 declare class PayPalModuleService extends PayPalModuleService_base {
     protected cfg: import("./types/config").PayPalModuleConfig;
     private tokenRefreshPromise;
     private pgForMetrics;
+    private webhookUrlMigrationChecked;
+    private webhookHealScheduled;
     constructor(...args: any[]);
     private get bnCode();
     private getSettingsData;
     private ensureSettingsDefaults;
+    /**
+     * Onboarding + API-detail settings with plugin defaults filled in (and
+     * persisted) for any key that is still unset.
+     */
     getApiDetails(): Promise<{
         onboarding: Record<string, any>;
         apiDetails: Record<string, any>;
@@ -58,12 +74,37 @@ declare class PayPalModuleService extends PayPalModuleService_base {
     private getCurrentEnvironment;
     private getEnvCreds;
     private extractSellerEmail;
+    /**
+     * Seller onboarding status
+     * (`/v1/customer/partners/{partner-id}/merchant-integrations/{merchant-id}`),
+     * read with the SELLER's own credentials.
+     *
+     * Onboarding is `integration_type: FIRST_PARTY`, and for a first-party
+     * integration PayPal only accepts this call from the seller: with the
+     * partner's token it answers 401 AUTHORIZATION_ERROR ("If it's a first party
+     * integration this request shouldn't come with the partner scope"). 1.3.9
+     * tried the partner's credentials first, through the partner service; that
+     * attempt could never succeed and was removed.
+     */
+    private lookupMerchantIntegration;
     private fetchMerchantIntegrationDetails;
+    private fetchMerchantIntegrationWithSellerCredentials;
     private getAppAccessTokenForCredentials;
     private fetchSellerProfileFromDirectCredentials;
     private hydrateSellerMetadataFromCredentials;
     private syncRowFieldsFromMetadata;
+    /**
+     * Switch the active environment (`sandbox` | `live`). Credentials are stored
+     * per environment, so switching never discards the other environment's
+     * credentials — it only changes which set is active and clears the cached
+     * app token.
+     */
     setEnvironment(env: Environment): Promise<any>;
+    /**
+     * Request a PayPal partner-referral onboarding URL from the partner service.
+     * Returns the URL to open in PayPal's mini-browser plus the `return_url` the
+     * popup lands on afterwards.
+     */
     createOnboardingLink(input?: {
         email?: string;
         products?: string[];
@@ -72,7 +113,18 @@ declare class PayPalModuleService extends PayPalModuleService_base {
         onboarding_url: string;
         return_url: string;
     }>;
+    /**
+     * Redeem the `state` from an onboarding return_url. Returns the environment
+     * the admin started that onboarding for, or null when the state is missing,
+     * wrong or expired. Single use: a matching state is cleared.
+     *
+     * Reads the settings row directly (not the process-local cache) so a link
+     * minted on another instance is seen.
+     */
+    consumeOnboardingState(state: string | undefined): Promise<Environment | null>;
+    /** Mark the connection as onboarding-in-progress (creates the row if needed). */
     startOnboarding(): Promise<void>;
+    /** Persist the `authCode`/`sharedId` PayPal hands back after onboarding. */
     saveOnboardCallback(input: {
         authCode: string;
         sharedId: string;
@@ -93,11 +145,21 @@ declare class PayPalModuleService extends PayPalModuleService_base {
         updated_at: Date;
         deleted_at: Date | null;
     }>;
+    /**
+     * Complete partner onboarding: exchange the single-use `authCode` for a
+     * seller access token, fetch the seller's REST credentials, and store them.
+     * Idempotent — a repeated exchange of an already-consumed code is a no-op
+     * when credentials for that environment are already saved.
+     */
     exchangeAndSaveSellerCredentials(input: {
         authCode: string;
         sharedId: string;
         env?: "sandbox" | "live";
     }): Promise<void>;
+    /**
+     * Store seller REST credentials for an environment (encrypted at rest when
+     * `PAYPAL_ENCRYPTION_KEY` is set) and make sure a webhook is registered.
+     */
     saveSellerCredentials(input: {
         clientId: string;
         clientSecret: string;
@@ -121,6 +183,10 @@ declare class PayPalModuleService extends PayPalModuleService_base {
         updated_at: Date;
         deleted_at: Date | null;
     }>;
+    /**
+     * Save manually-entered credentials, then best-effort look up the seller's
+     * merchant id / email from PayPal so the admin UI can display them.
+     */
     saveAndHydrateSellerCredentials(input: {
         clientId: string;
         clientSecret: string;
@@ -152,8 +218,6 @@ declare class PayPalModuleService extends PayPalModuleService_base {
     /** Legacy webhook path (blocked by Medusa's store publishable-key guard). */
     private resolveLegacyWebhookUrl;
     private isLocalWebhookUrl;
-    private webhookUrlMigrationChecked;
-    private webhookHealScheduled;
     private migrateLegacyWebhookUrl;
     private ensureWebhookRegistration;
     private maskValue;
@@ -191,25 +255,72 @@ declare class PayPalModuleService extends PayPalModuleService_base {
         seller_email: string | null;
         updated_at: any;
     }>;
+    private static merchantLookupCache;
+    private static merchantLookupInflight;
+    private static MERCHANT_STATUS_TTL_MS;
+    private static clearMerchantLookups;
+    /**
+     * Whether the connected seller can take payments, from PayPal's seller
+     * onboarding status: email confirmed, payments receivable, PayPal payments
+     * (`PPCP_STANDARD` subscribed + `PAY_WITH_PAYPAL` active) and Advanced Card
+     * payments (`PPCP_CUSTOM` subscribed + `CUSTOM_CARD_PROCESSING` active), plus
+     * the notices to show the merchant when any of those is not met.
+     *
+     * Makes an outbound call, so it is cached for a few minutes per seller and
+     * kept out of `getStatus()` (which must stay a side-effect-free read).
+     * Never throws: a failed lookup is reported as `available: false`.
+     */
+    getMerchantStatus(envOverride?: Environment, opts?: {
+        refresh?: boolean;
+    }): Promise<MerchantStatusReport>;
+    /**
+     * Remove the active environment's credentials. The other environment (if
+     * connected) is untouched, so the row stays "connected" when it still holds
+     * a usable credential set.
+     */
     disconnect(): Promise<void>;
+    /**
+     * Cached client-credentials access token for the active environment.
+     * Refreshes single-flight when the stored token is within two minutes of
+     * expiry so concurrent callers never race to mint duplicate tokens.
+     */
     getAppAccessToken(): Promise<string>;
     private refreshAccessToken;
+    /**
+     * Mint a browser `client_token` (required by the hosted card fields SDK),
+     * cached until shortly before PayPal's stated expiry with single-flight
+     * refresh. The unauthenticated store config route calls this on every
+     * request — without the cache each anonymous hit costs an outbound PayPal
+     * call, which is both slow and an amplification vector.
+     */
     generateClientToken(opts?: {
         locale?: string;
     }): Promise<string>;
+    private static clientTokenCache;
+    private static clientTokenInflight;
+    private mintClientToken;
+    /** The plugin settings singleton (`{ data }`), never null. */
     getSettings(): Promise<{
         data: Record<string, any>;
     }>;
     private deepMerge;
+    /** Deep-merge `patch` into the settings singleton and return the result. */
     saveSettings(patch: Record<string, any>): Promise<{
         data: Record<string, any>;
     }>;
+    /** Decrypted REST credentials for the active environment; throws if unset. */
     getActiveCredentials(): Promise<{
         environment: Environment;
         client_id: string;
         client_secret: string;
     }>;
+    /** Fetch a PayPal order (`GET /v2/checkout/orders/{id}`). */
     getOrderDetails(orderId: string): Promise<any>;
+    /**
+     * Insert a webhook event row. Returns `{ created: false, event }` instead of
+     * throwing when `event_id` already exists, so the webhook route can treat a
+     * redelivery as a duplicate.
+     */
     createWebhookEventRecord(input: {
         event_id: string;
         event_type: string;
@@ -241,6 +352,7 @@ declare class PayPalModuleService extends PayPalModuleService_base {
             deleted_at: Date | null;
         };
     }>;
+    /** Update processing state on a webhook event row. */
     updateWebhookEventRecord(input: {
         id: string;
         status?: string;
@@ -277,6 +389,10 @@ declare class PayPalModuleService extends PayPalModuleService_base {
      * caller's payment flow.
      */
     recordAuditEvent(eventType: string, metadata?: Record<string, unknown>): Promise<null>;
+    /**
+     * Increment a named counter in `paypal_metric`, merging any metadata.
+     * Best-effort — never throws.
+     */
     recordMetric(name: string, metadata?: Record<string, unknown>): Promise<{
         id: string;
         name: string;
@@ -285,7 +401,12 @@ declare class PayPalModuleService extends PayPalModuleService_base {
         updated_at: Date;
         deleted_at: Date | null;
     } | null>;
+    /** Audit-log a payment event under the `payment_` prefix. */
     recordPaymentLog(eventType: string, metadata?: Record<string, unknown>): Promise<null>;
+    /**
+     * POST an operational alert to every configured `PAYPAL_ALERT_WEBHOOK_URLS`
+     * endpoint. Delivery results are audit-logged; failures never throw.
+     */
     sendAlert(input: {
         type: string;
         message: string;

@@ -1,3 +1,4 @@
+/** Number of decimal places PayPal expects for a currency (0, 2, or 3). */
 export declare function getCurrencyExponent(currencyCode: string): 2 | 0 | 3;
 /**
  * Coerce a Medusa monetary amount into a plain JS number.

@@ -2,6 +2,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.GET = GET;
 exports.POST = POST;
+/** GET /admin/paypal/environment — the active environment (`sandbox` | `live`). */
 async function GET(req, res) {
     try {
         const paypal = req.scope.resolve("paypal_onboarding");
@@ -15,6 +16,7 @@ async function GET(req, res) {
         return res.status(500).json({ message: "Failed to load environment" });
     }
 }
+/** POST /admin/paypal/environment — switch environment and return the new status. */
 async function POST(req, res) {
     try {
         const paypal = req.scope.resolve("paypal_onboarding");

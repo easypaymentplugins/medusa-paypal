@@ -1,4 +1,8 @@
-import type { MedusaNextFunction, MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
+import type {
+  MedusaNextFunction,
+  MedusaRequest,
+  MedusaResponse,
+} from "@medusajs/framework/http"
 
 /**
  * Lightweight in-memory rate limiter for the public store payment routes.
@@ -53,12 +57,12 @@ function clientKey(req: MedusaRequest): string {
   const fwd = req.headers["x-forwarded-for"]
   const fwdRaw = Array.isArray(fwd) ? fwd[fwd.length - 1] : fwd
   const parts = fwdRaw
-    ? fwdRaw.split(",").map((s) => s.trim()).filter(Boolean)
+    ? fwdRaw
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
     : []
-  const ip =
-    parts[parts.length - 1] ||
-    req.socket?.remoteAddress ||
-    "unknown"
+  const ip = parts[parts.length - 1] || req.socket?.remoteAddress || "unknown"
   return ip
 }
 
@@ -75,7 +79,14 @@ export type RateLimiterOptions = {
   windowEnvVar?: string
 }
 
-export function createRateLimiter(scope: string, options: RateLimiterOptions = {}) {
+/**
+ * Build a fixed-window rate-limit middleware with its own bucket map. `scope`
+ * namespaces the buckets so limiters on different routes never share counts.
+ */
+export function createRateLimiter(
+  scope: string,
+  options: RateLimiterOptions = {}
+) {
   const buckets = new Map<string, Bucket>()
   const maxEnvVar = options.maxEnvVar || "PAYPAL_RATE_LIMIT_MAX"
   const windowEnvVar = options.windowEnvVar || "PAYPAL_RATE_LIMIT_WINDOW_MS"
@@ -117,7 +128,10 @@ export function createRateLimiter(scope: string, options: RateLimiterOptions = {
     }
 
     if (bucket.count > max) {
-      const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000))
+      const retryAfterSec = Math.max(
+        1,
+        Math.ceil((bucket.resetAt - now) / 1000)
+      )
       res.setHeader("Retry-After", String(retryAfterSec))
       return res
         .status(429)

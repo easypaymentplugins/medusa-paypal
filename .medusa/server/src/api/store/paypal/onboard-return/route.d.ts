@@ -10,8 +10,9 @@ import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http";
  *
  * This route is the authoritative, partner.js-independent completion path. It:
  *   1. exchanges PayPal's `authCode` + `sharedId` for seller credentials
- *      server-side (idempotent — safe even if partner.js's onboardingCallback or
- *      admin status polling also completes the exchange),
+ *      server-side — only when the request carries the `state` of an
+ *      onboarding link this shop's admin generated (idempotent — safe even if
+ *      partner.js's onboardingCallback also completes the exchange),
  *   2. relays whatever query params PayPal appended back to the opener (the
  *      Medusa Admin connection page) via postMessage so it can refresh
  *      immediately, and

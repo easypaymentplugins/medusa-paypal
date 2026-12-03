@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.GET = GET;
+/** GET /admin/paypal/onboarding-status — connection status for the active environment. */
 async function GET(req, res) {
     try {
         const paypal = req.scope.resolve("paypal_onboarding");

@@ -5,5 +5,5 @@
  * re-declared across the providers, credential resolver, and store routes.
  * Sent as the `PayPal-Partner-Attribution-Id` header on outbound PayPal calls.
  */
-export declare const PAYPAL_PARTNER_ATTRIBUTION_ID = "MBJTechnolabs_SI_SPB";
+export declare const PAYPAL_PARTNER_ATTRIBUTION_ID = "MBJ_Medusa_SI";
 //# sourceMappingURL=partner.d.ts.map

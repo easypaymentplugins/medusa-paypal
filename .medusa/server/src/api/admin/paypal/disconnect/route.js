@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.POST = POST;
+/** POST /admin/paypal/disconnect — drop the active environment's credentials. */
 async function POST(req, res) {
     try {
         const paypal = req.scope.resolve("paypal_onboarding");

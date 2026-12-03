@@ -1,4 +1,5 @@
 import PayPalModuleService from "./service";
+/** Container registration key for the module service. */
 export declare const PAYPAL_MODULE = "paypal_onboarding";
 declare const _default: import("@medusajs/types").ModuleExports<typeof PayPalModuleService> & {
     linkable: {

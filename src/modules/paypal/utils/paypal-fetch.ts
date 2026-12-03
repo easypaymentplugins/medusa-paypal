@@ -3,6 +3,81 @@
  * optional retry for critical payment operations.
  */
 
+import { PAYPAL_PARTNER_ATTRIBUTION_ID } from "./partner"
+import { isRequestLoggingEnabled, logOutbound } from "./request-logger"
+
+// ---------------------------------------------------------------------------
+// Partner attribution (BN code)
+// ---------------------------------------------------------------------------
+
+const ATTRIBUTION_HEADER = "PayPal-Partner-Attribution-Id"
+
+/** True for PayPal's own API hosts (`api-m.paypal.com`, the sandbox, …). */
+function isPayPalHost(input: string | URL): boolean {
+  try {
+    const hostname = new URL(String(input)).hostname.toLowerCase()
+    return hostname === "paypal.com" || hostname.endsWith(".paypal.com")
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Guarantee the BN code on every request to PayPal.
+ *
+ * Call sites used to add the header themselves, and several (order lookups,
+ * webhook verification, the invoice subscriber) did not, so those calls went
+ * out unattributed. Enforcing it here means a new call site cannot forget.
+ * A header the caller already set is kept, and non-PayPal hosts (the partner
+ * onboarding service, alert webhooks) are left alone. The original shape of
+ * `headers` is preserved so the request log shows them as the caller wrote
+ * them.
+ */
+export function withPartnerAttribution(
+  input: string | URL,
+  init: RequestInit = {}
+): RequestInit {
+  if (!isPayPalHost(input)) return init
+
+  const headers = init.headers
+  const wanted = ATTRIBUTION_HEADER.toLowerCase()
+
+  if (!headers) {
+    return {
+      ...init,
+      headers: { [ATTRIBUTION_HEADER]: PAYPAL_PARTNER_ATTRIBUTION_ID },
+    }
+  }
+  if (typeof Headers !== "undefined" && headers instanceof Headers) {
+    if (headers.has(ATTRIBUTION_HEADER)) return init
+    const next = new Headers(headers)
+    next.set(ATTRIBUTION_HEADER, PAYPAL_PARTNER_ATTRIBUTION_ID)
+    return { ...init, headers: next }
+  }
+  if (Array.isArray(headers)) {
+    if (headers.some((pair) => String(pair?.[0]).toLowerCase() === wanted)) {
+      return init
+    }
+    return {
+      ...init,
+      headers: [
+        ...headers,
+        [ATTRIBUTION_HEADER, PAYPAL_PARTNER_ATTRIBUTION_ID],
+      ],
+    }
+  }
+  if (Object.keys(headers).some((name) => name.toLowerCase() === wanted)) {
+    return init
+  }
+  return {
+    ...init,
+    headers: {
+      ...(headers as Record<string, string>),
+      [ATTRIBUTION_HEADER]: PAYPAL_PARTNER_ATTRIBUTION_ID,
+    },
+  }
+}
+
 export const PAYPAL_HTTP_TIMEOUT_MS = (() => {
   const v = Number(process.env.PAYPAL_HTTP_TIMEOUT_MS)
   return Number.isFinite(v) && v > 0 ? v : 30_000
@@ -42,7 +117,12 @@ function cbHostKey(input: string | URL): string {
 function getBreaker(host: string): Breaker {
   let b = breakers.get(host)
   if (!b) {
-    b = { state: "closed", failures: [], openedAt: 0, halfOpenProbeInFlight: false }
+    b = {
+      state: "closed",
+      failures: [],
+      openedAt: 0,
+      halfOpenProbeInFlight: false,
+    }
     breakers.set(host, b)
   }
   return b
@@ -87,7 +167,7 @@ function cbAllowRequest(host: string): boolean {
   return true
 }
 
-class CircuitOpenError extends Error {
+export class CircuitOpenError extends Error {
   constructor() {
     super(
       "PayPal circuit breaker is open — API calls are temporarily blocked after repeated failures. Will retry automatically."
@@ -100,14 +180,26 @@ class CircuitOpenError extends Error {
 // Core fetch with timeout + circuit breaker
 // ---------------------------------------------------------------------------
 
+/**
+ * `fetch` with a default timeout (`PAYPAL_HTTP_TIMEOUT_MS`) and a per-host
+ * circuit breaker. 5xx responses and network/timeout errors count as failures;
+ * once the breaker opens, calls to that host reject immediately with
+ * `CircuitOpenError` until the half-open probe succeeds. Requests to PayPal
+ * always carry the partner attribution (BN) header: see
+ * `withPartnerAttribution`.
+ */
 export function paypalFetch(
   input: string | URL,
-  init: RequestInit = {}
+  requestInit: RequestInit = {}
 ): Promise<Response> {
+  const init = withPartnerAttribution(input, requestInit)
   const host = cbHostKey(input)
   if (!cbAllowRequest(host)) {
     return Promise.reject(new CircuitOpenError())
   }
+
+  const logging = isRequestLoggingEnabled()
+  const startedAt = logging ? Date.now() : 0
 
   const fetchPromise = init.signal
     ? fetch(input, init)
@@ -123,10 +215,47 @@ export function paypalFetch(
       } else {
         cbRecordSuccess(host)
       }
+      if (logging) {
+        // Read the body off a CLONE so the caller's stream is untouched, and
+        // fire-and-forget so logging never delays the response.
+        res
+          .clone()
+          .text()
+          .then((responseBody) =>
+            logOutbound({
+              method: String(init.method || "GET").toUpperCase(),
+              url: String(input),
+              requestHeaders: init.headers,
+              requestBody: init.body,
+              status: res.status,
+              statusText: res.statusText,
+              responseHeaders: res.headers,
+              responseBody,
+              durationMs: Date.now() - startedAt,
+            })
+          )
+          .catch(() => {
+            // best-effort: logging must never affect the payment flow
+          })
+      }
       return res
     },
     (err) => {
       cbRecordFailure(host)
+      if (logging) {
+        try {
+          logOutbound({
+            method: String(init.method || "GET").toUpperCase(),
+            url: String(input),
+            requestHeaders: init.headers,
+            requestBody: init.body,
+            durationMs: Date.now() - startedAt,
+            error: err,
+          })
+        } catch {
+          // best-effort only
+        }
+      }
       throw err
     }
   )
@@ -145,9 +274,26 @@ function jitteredDelay(attempt: number): number {
 }
 
 function isRetryable(err: unknown): boolean {
-  if (err instanceof CircuitOpenError) return true
+  // An open breaker stays open for CB_HALF_OPEN_MS (60s); all retry attempts
+  // finish within a few seconds, so retrying it is pure wasted latency.
+  if (err instanceof CircuitOpenError) return false
   if (err instanceof Error) {
     if (err.name === "TimeoutError" || err.name === "AbortError") return true
+    // Node's fetch surfaces network failures (DNS, ECONNRESET, socket hangup)
+    // as `TypeError: fetch failed` — exactly the transient class retries are
+    // for. The request never reached PayPal (or died mid-flight), and the
+    // PayPal-Request-Id makes the replay safe.
+    if (err instanceof TypeError) return true
+    const code = (err as NodeJS.ErrnoException).code
+    if (
+      code === "ECONNRESET" ||
+      code === "ECONNREFUSED" ||
+      code === "ETIMEDOUT" ||
+      code === "EAI_AGAIN" ||
+      code === "UND_ERR_SOCKET"
+    ) {
+      return true
+    }
   }
   return false
 }
@@ -156,6 +302,11 @@ function isRetryableStatus(status: number): boolean {
   return status >= 500 || status === 429
 }
 
+/**
+ * `paypalFetch` with bounded exponential-backoff retries on 5xx/429, timeouts,
+ * and an open circuit. Only use for calls that are idempotent on PayPal's side
+ * (i.e. carry a `PayPal-Request-Id`) — otherwise a retry can double-charge.
+ */
 export async function paypalFetchWithRetry(
   input: string | URL,
   init: RequestInit = {}
@@ -165,6 +316,13 @@ export async function paypalFetchWithRetry(
     try {
       const res = await paypalFetch(input, init)
       if (isRetryableStatus(res.status) && attempt < MAX_RETRIES) {
+        // Drain the discarded body so the underlying socket is released back
+        // to the pool instead of leaking while we retry.
+        try {
+          await res.body?.cancel()
+        } catch {
+          // best-effort cleanup only
+        }
         const delay = jitteredDelay(attempt)
         await new Promise((r) => setTimeout(r, delay))
         continue

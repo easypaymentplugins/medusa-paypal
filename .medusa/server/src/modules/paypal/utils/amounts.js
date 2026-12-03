@@ -3,15 +3,17 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.getCurrencyExponent = getCurrencyExponent;
 exports.toAmountNumber = toAmountNumber;
 exports.formatAmountForPayPal = formatAmountForPayPal;
+/**
+ * Currencies PayPal requires as whole numbers (no decimal component).
+ * See https://developer.paypal.com/api/rest/reference/currency-codes/
+ */
 const ZERO_DECIMAL_CURRENCIES = new Set([
     "BIF",
     "CLP",
     "DJF",
     "GNF",
-    // PayPal does NOT support decimals for HUF, JPY and TWD — even though HUF and
-    // TWD have 2 ISO 4217 minor digits, PayPal rejects amounts like "1000.00" for
-    // them (DECIMAL_PRECISION). They must be sent as whole numbers ("1000").
-    // See https://developer.paypal.com/api/rest/reference/currency-codes/
+    // HUF and TWD have 2 ISO 4217 minor digits, but PayPal still rejects
+    // "1000.00" for them (DECIMAL_PRECISION) — they must be sent as "1000".
     "HUF",
     "JPY",
     "KMF",
@@ -27,7 +29,15 @@ const ZERO_DECIMAL_CURRENCIES = new Set([
     "XOF",
     "XPF",
 ]);
-const THREE_DECIMAL_CURRENCIES = new Set(["BHD", "IQD", "JOD", "KWD", "OMR", "TND"]);
+const THREE_DECIMAL_CURRENCIES = new Set([
+    "BHD",
+    "IQD",
+    "JOD",
+    "KWD",
+    "OMR",
+    "TND",
+]);
+/** Number of decimal places PayPal expects for a currency (0, 2, or 3). */
 function getCurrencyExponent(currencyCode) {
     const code = currencyCode.toUpperCase();
     if (ZERO_DECIMAL_CURRENCIES.has(code)) {

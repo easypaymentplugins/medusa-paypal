@@ -9,6 +9,18 @@ const paypal_auth_1 = require("../../../../modules/paypal/utils/paypal-auth");
 const partner_1 = require("../../../../modules/paypal/utils/partner");
 const paypal_fetch_1 = require("../../../../modules/paypal/utils/paypal-fetch");
 const payment_session_1 = require("../../../../modules/paypal/utils/payment-session");
+const storefront_url_1 = require("../../../../modules/paypal/utils/storefront-url");
+const order_context_1 = require("../../../../modules/paypal/utils/order-context");
+/**
+ * A merchant-entered name setting, or "" when it is unset. The admin form
+ * pre-filled "PayPal" for the brand and card-statement names until 1.3.10, so
+ * stores that saved it sent "PayPal" as their own business name; that value
+ * is treated as unset (the brand name then falls back to the store's name).
+ */
+function merchantName(setting) {
+    const name = typeof setting === "string" ? setting.trim() : "";
+    return name.toLowerCase() === "paypal" ? "" : name;
+}
 function resolveIdempotencyKey(req, suffix, fallback) {
     const header = req.headers["idempotency-key"] ||
         req.headers["Idempotency-Key"] ||
@@ -45,20 +57,17 @@ async function getExistingPayPalOrderId(req, cartId) {
     const session = await (0, payment_session_1.findPayPalSessionForCart)(cartId, req.scope);
     return (0, payment_session_1.getStoredPayPalOrderId)(session?.session_data);
 }
-function resolveReturnUrl(req) {
-    const configured = process.env.STOREFRONT_URL || process.env.STORE_URL;
-    if (!configured) {
-        return undefined;
-    }
-    return `${configured.replace(/\/$/, "")}/checkout`;
-}
-function resolveCancelUrl(req) {
-    const configured = process.env.STOREFRONT_URL || process.env.STORE_URL;
-    if (!configured) {
-        return undefined;
-    }
-    return `${configured.replace(/\/$/, "")}/cart`;
-}
+/**
+ * POST /store/paypal/create-order — create (or reuse) the PayPal order for a
+ * cart and store its id on the cart's PayPal payment session.
+ *
+ * Returns `{ id }` — the PayPal order id the storefront hands to the JS SDK.
+ * Line items and an amount breakdown are sent when `sendItemDetails` is on,
+ * with rounding drift reconciled so PayPal's strict total checks pass. The
+ * shipping address the buyer entered at checkout is sent with
+ * `shipping_preference: SET_PROVIDED_ADDRESS` unless `sendShippingAddress` is
+ * turned off.
+ */
 async function POST(req, res) {
     const paypal = req.scope.resolve("paypal_onboarding");
     const logger = req.scope.resolve(utils_1.ContainerRegistrationKeys.LOGGER);
@@ -80,16 +89,24 @@ async function POST(req, res) {
         // charged the stale total.
         const existingOrderId = await getExistingPayPalOrderId(req, cartId);
         const query = req.scope.resolve("query");
+        // NOTE: do not add `shipping_methods.*` here. Medusa's totals decorator
+        // computes shipping from whatever shipping-method rows are loaded, so a
+        // partial selection (e.g. `shipping_methods.id`, without `amount`) makes
+        // `total`/`shipping_subtotal` come back WITHOUT shipping and the buyer is
+        // under-charged. Left unrequested, the query computes every total below
+        // (including `shipping_subtotal`) from the full cart.
         const { data } = await query.graph({
             entity: "cart",
             fields: [
                 "id",
                 "total",
                 "subtotal",
+                "item_subtotal",
+                "shipping_subtotal",
                 "shipping_total",
                 "tax_total",
                 "discount_total",
-                "gift_card_total",
+                "discount_subtotal",
                 "currency_code",
                 "region.currency_code",
                 "items.title",
@@ -112,28 +129,70 @@ async function POST(req, res) {
         const settingsData = (settings.data || {});
         const additionalSettings = settingsData.additional_settings || {};
         const apiDetails = settingsData.api_details || {};
-        const advancedCardSettings = (settingsData.advanced_card_payments || {});
+        const advancedCardSettings = (settingsData.advanced_card_payments ||
+            {});
         const threeDsRaw = typeof advancedCardSettings.threeDS === "string"
             ? advancedCardSettings.threeDS
             : "when_required";
         const threeDsMethod = isCardPayment
-            ? (threeDsRaw === "always"
+            ? threeDsRaw === "always"
                 ? "SCA_ALWAYS"
-                : "SCA_WHEN_REQUIRED")
+                : "SCA_WHEN_REQUIRED"
             : null;
-        const configuredCurrency = typeof apiDetails.currency_code === "string"
-            ? (0, currencies_1.normalizeCurrencyCode)(apiDetails.currency_code)
-            : (0, currencies_1.normalizeCurrencyCode)(process.env.PAYPAL_CURRENCY || "EUR");
-        const currency = (0, currencies_1.normalizeCurrencyCode)(cart.region?.currency_code || cart.currency_code || configuredCurrency);
+        const currencyConfig = (0, currencies_1.resolvePayPalCurrencyConfig)(apiDetails);
+        const currency = (0, currencies_1.normalizeCurrencyCode)(cart.region?.currency_code ||
+            cart.currency_code ||
+            currencyConfig.fallback);
         (0, currencies_1.assertPayPalCurrencySupported)({
             currencyCode: currency,
-            paypalCurrencyOverride: configuredCurrency,
+            paypalCurrencyOverride: currencyConfig.override,
         });
         const exponent = (0, amounts_1.getCurrencyExponent)(currency);
         const totalMajor = Number(cart.total || 0);
         const value = totalMajor.toFixed(exponent);
+        // The buyer enters the shipping address in the storefront before paying, so
+        // it is sent with the order (`shipping_preference: SET_PROVIDED_ADDRESS`)
+        // and PayPal shows it as fixed instead of offering the addresses on the
+        // buyer's PayPal account. Required by PayPal's partner review, and PayPal
+        // only applies Seller Protection to the address on the order. On by
+        // default; `sendShippingAddress: false` (or
+        // PAYPAL_SEND_SHIPPING_ADDRESS=false) turns it off. Deliberately a
+        // SEPARATE query: adding relation fields to the totals query above has
+        // broken the totals decorator before (see the shipping_methods warning).
+        const sendShippingAddress = additionalSettings.sendShippingAddress !== false &&
+            String(process.env.PAYPAL_SEND_SHIPPING_ADDRESS || "")
+                .trim()
+                .toLowerCase() !== "false";
+        let paypalShipping = null;
+        if (sendShippingAddress) {
+            try {
+                const { data: addrData } = await query.graph({
+                    entity: "cart",
+                    fields: [
+                        "id",
+                        "shipping_address.first_name",
+                        "shipping_address.last_name",
+                        "shipping_address.address_1",
+                        "shipping_address.address_2",
+                        "shipping_address.city",
+                        "shipping_address.province",
+                        "shipping_address.postal_code",
+                        "shipping_address.country_code",
+                    ],
+                    filters: { id: cartId },
+                });
+                // Null for a cart without a complete address (e.g. digital goods):
+                // PayPal rejects incomplete addresses, so none is sent then.
+                paypalShipping = (0, order_context_1.buildPayPalShipping)(addrData?.[0]?.shipping_address);
+            }
+            catch (e) {
+                // The address is an addition to the order, never a checkout blocker.
+                logger.warn(`[paypal] create-order: could not read the shipping address (request_id=${requestId}): ${e instanceof Error ? e.message : String(e)}`);
+            }
+        }
         // Reuse the stored PayPal order only when it still matches the cart: same
-        // amount, same currency, and still in a reusable (pre-terminal) state. On
+        // amount, same currency, same shipping address, and still in a reusable
+        // (pre-terminal) state. On
         // mismatch fall through and create a fresh order (which replaces the
         // stored id on the session). If PayPal can't be reached for the check,
         // reuse the stored id — matching the previous behavior rather than
@@ -153,17 +212,26 @@ async function POST(req, res) {
                     const existingOrder = await checkResp.json();
                     const existingAmount = existingOrder?.purchase_units?.[0]?.amount;
                     const existingStatus = String(existingOrder?.status || "").toUpperCase();
-                    const reusableStatus = ["CREATED", "APPROVED", "PAYER_ACTION_REQUIRED"].includes(existingStatus);
+                    const reusableStatus = [
+                        "CREATED",
+                        "APPROVED",
+                        "PAYER_ACTION_REQUIRED",
+                    ].includes(existingStatus);
                     const amountMatches = String(existingAmount?.value || "") === value &&
-                        String(existingAmount?.currency_code || "").toUpperCase() === currency;
-                    if (reusableStatus && amountMatches) {
+                        String(existingAmount?.currency_code || "").toUpperCase() ===
+                            currency;
+                    // An order created for a previous address would show (and protect)
+                    // the wrong destination, so it is replaced when the address changed.
+                    const shippingMatches = !paypalShipping ||
+                        (0, order_context_1.sameShipping)(existingOrder?.purchase_units?.[0]?.shipping, paypalShipping);
+                    if (reusableStatus && amountMatches && shippingMatches) {
                         return res.json({ id: existingOrderId });
                     }
                     if (existingStatus === "COMPLETED") {
                         // Already paid — never mint a second order for this cart.
                         return res.json({ id: existingOrderId });
                     }
-                    logger.info(`[paypal] create-order: stored order ${existingOrderId} is stale (status=${existingStatus}, amount=${existingAmount?.value} ${existingAmount?.currency_code} vs cart ${value} ${currency}) — creating a fresh order (request_id=${requestId})`);
+                    logger.info(`[paypal] create-order: stored order ${existingOrderId} is stale (status=${existingStatus}, amount=${existingAmount?.value} ${existingAmount?.currency_code} vs cart ${value} ${currency}, shipping_matches=${shippingMatches}) — creating a fresh order (request_id=${requestId})`);
                 }
                 else if (checkResp.status !== 404) {
                     // Transient PayPal-side failure: reuse rather than block checkout.
@@ -180,57 +248,93 @@ async function POST(req, res) {
             ? additionalSettings.paymentAction
             : "capture";
         const paymentAction = paymentActionRaw === "authorize" ? "AUTHORIZE" : "CAPTURE";
-        const brandName = typeof additionalSettings.brandName === "string"
-            ? additionalSettings.brandName
-            : undefined;
-        const landingPageRaw = typeof additionalSettings.landingPage === "string"
-            ? additionalSettings.landingPage
-            : undefined;
-        const landingPage = landingPageRaw === "login"
-            ? "LOGIN"
-            : landingPageRaw === "billing"
-                ? "BILLING"
-                : landingPageRaw === "no_preference"
-                    ? "NO_PREFERENCE"
-                    : undefined;
+        const brandName = merchantName(additionalSettings.brandName) || undefined;
+        const landingPage = (0, order_context_1.resolveLandingPage)(additionalSettings.landingPage);
         const requireInstantPayment = typeof additionalSettings.requireInstantPayment === "boolean"
             ? additionalSettings.requireInstantPayment
             : undefined;
         const sendItemDetails = additionalSettings.sendItemDetails !== false;
-        const statementName = typeof additionalSettings.creditCardStatementName === "string"
-            ? additionalSettings.creditCardStatementName.trim()
-            : "";
+        const statementName = merchantName(additionalSettings.creditCardStatementName);
         const invoicePrefix = typeof additionalSettings.invoicePrefix === "string"
             ? additionalSettings.invoicePrefix
             : "";
         const cartIdSuffix = cart.id.slice(-12).toUpperCase();
         const invoiceId = `${invoicePrefix}${cartIdSuffix}`.trim() || cart.id;
-        const returnUrl = (typeof apiDetails.storefront_url === "string" && apiDetails.storefront_url.trim()
-            ? `${apiDetails.storefront_url.replace(/\/$/, "")}/checkout`
-            : resolveReturnUrl(req));
-        const cancelUrl = (typeof apiDetails.storefront_url === "string" && apiDetails.storefront_url.trim()
-            ? `${apiDetails.storefront_url.replace(/\/$/, "")}/cart`
-            : resolveCancelUrl(req));
-        const applicationContext = {
-            ...(brandName ? { brand_name: brandName } : {}),
-            ...(landingPage ? { landing_page: landingPage } : {}),
-            ...(requireInstantPayment ? { payment_method_preference: "IMMEDIATE_PAYMENT_REQUIRED" } : {}),
+        const storefrontUrl = (0, storefront_url_1.resolveStorefrontUrl)({
+            configured: apiDetails.storefront_url,
+            envUrl: process.env.STOREFRONT_URL || process.env.STORE_URL,
+            origin: req.headers.origin,
+            storeCors: req.scope.resolve(utils_1.ContainerRegistrationKeys.CONFIG_MODULE)
+                .projectConfig.http.storeCors,
+        });
+        const returnUrl = storefrontUrl ? `${storefrontUrl}/checkout` : undefined;
+        const cancelUrl = storefrontUrl ? `${storefrontUrl}/cart` : undefined;
+        // brand_name should show the MERCHANT, not "PayPal": use the admin-set
+        // brand name, falling back to the store's own name (PayPal partner review,
+        // 2026-10-06).
+        let resolvedBrandName = brandName;
+        if (!resolvedBrandName) {
+            try {
+                const { data: storeData } = await query.graph({
+                    entity: "store",
+                    fields: ["name"],
+                });
+                const storeName = String(storeData?.[0]?.name || "").trim();
+                if (storeName)
+                    resolvedBrandName = storeName;
+            }
+            catch {
+                // brand name is cosmetic — never block checkout on it
+            }
+        }
+        // PayPal deprecated the order-level application_context: the checkout
+        // experience now rides on payment_source.paypal.experience_context (and
+        // payment_source.card.experience_context for the 3DS redirect URLs).
+        // landing_page LOGIN and user_action PAY_NOW are what PayPal's partner
+        // review asks for; the admin can still pick the guest checkout page.
+        const experienceContext = {
+            ...(resolvedBrandName
+                ? { brand_name: resolvedBrandName.slice(0, 127) }
+                : {}),
+            landing_page: landingPage,
+            user_action: "PAY_NOW",
+            ...(requireInstantPayment
+                ? { payment_method_preference: "IMMEDIATE_PAYMENT_REQUIRED" }
+                : {}),
             ...(returnUrl ? { return_url: returnUrl } : {}),
             ...(cancelUrl ? { cancel_url: cancelUrl } : {}),
         };
-        const subtotalMajor = Number(cart.subtotal || 0);
-        const shippingMajor = Number(cart.shipping_total || 0);
+        // Medusa v2's `cart.subtotal` is items PLUS shipping (pre-tax, pre-discount)
+        // and its `total` is `subtotal + tax_total - discount_subtotal`. The PayPal
+        // breakdown needs the item-only subtotal for `item_total` — using
+        // `cart.subtotal` here made every cart with a shipping charge grow a bogus
+        // "Line Item Amount Offset" item worth the shipping fee plus a matching
+        // fake `shipping_discount` to make the numbers balance.
+        // Likewise `shipping_total` includes the tax on shipping, which
+        // `tax_total` already carries — PayPal's `shipping` must be the pre-tax
+        // `shipping_subtotal` or the breakdown is short by the shipping tax.
+        const shippingMajor = Number(cart.shipping_subtotal ?? cart.shipping_total ?? 0);
+        const subtotalMajor = cart.item_subtotal !== undefined && cart.item_subtotal !== null
+            ? Number(cart.item_subtotal || 0)
+            : Number(cart.subtotal || 0) - shippingMajor;
         const taxMajor = Number(cart.tax_total || 0);
-        const discountMajor = Number(cart.discount_total || 0);
-        const giftCardMajor = Number(cart.gift_card_total || 0);
-        const lineItems = Array.isArray(cart.items) ? cart.items : [];
+        // `discount_subtotal` is the pre-tax discount actually subtracted from the
+        // total; `discount_total` also carries the discount's tax share.
+        const discountMajor = Number(cart.discount_subtotal ?? cart.discount_total ?? 0);
+        const lineItems = Array.isArray(cart.items)
+            ? cart.items
+            : [];
         const purchaseItemsRaw = sendItemDetails
             ? lineItems
                 .map((item) => {
                 const quantity = Number(item?.quantity || 0);
-                const lineSubtotalMajor = Number(item?.subtotal ?? (Number(item?.unit_price || 0) * quantity));
-                const unitAmount = quantity > 0 ? parseFloat((lineSubtotalMajor / quantity).toFixed(exponent)) : 0;
-                if (!quantity || Number.isNaN(quantity) || Number.isNaN(unitAmount)) {
+                const lineSubtotalMajor = Number(item?.subtotal ?? Number(item?.unit_price || 0) * quantity);
+                const unitAmount = quantity > 0
+                    ? parseFloat((lineSubtotalMajor / quantity).toFixed(exponent))
+                    : 0;
+                if (!quantity ||
+                    Number.isNaN(quantity) ||
+                    Number.isNaN(unitAmount)) {
                     return null;
                 }
                 return {
@@ -274,7 +378,7 @@ async function POST(req, res) {
                 .reduce((sum, it) => sum + Number(it.unit_amount.value) * Number(it.quantity), 0)
                 .toFixed(exponent))
             : 0;
-        const discountValue = discountMajor + giftCardMajor;
+        const discountValue = discountMajor;
         // Build a breakdown only when we send line items. A breakdown whose
         // item_total has no matching items (or items with no item_total) is
         // rejected by PayPal, so with no items we send just the order total.
@@ -310,7 +414,7 @@ async function POST(req, res) {
                 if (gap > 0) {
                     breakdown.tax_total = {
                         currency_code: currency,
-                        value: parseFloat(((Number(breakdown.tax_total?.value || 0) + gap).toFixed(exponent))).toFixed(exponent),
+                        value: parseFloat((Number(breakdown.tax_total?.value || 0) + gap).toFixed(exponent)).toFixed(exponent),
                     };
                 }
                 else {
@@ -326,21 +430,26 @@ async function POST(req, res) {
         // instead of minting a fresh OAuth token on every create-order call.
         const base = (0, paypal_auth_1.getPayPalApiBase)(creds.environment);
         const accessToken = await paypal.getAppAccessToken();
-        // Deterministic-per-(cart, amount, currency) idempotency key for the PayPal
-        // call. The amount/currency MUST be part of the key: PayPal replays the
-        // cached response for a reused PayPal-Request-Id, so a key derived from the
-        // cart id alone would return the ORIGINAL order (at the original total)
-        // when the buyer changes the cart and a fresh order is minted — silently
-        // re-charging the stale amount and defeating the staleness check above.
-        // Kept distinct from `requestId` (the log/response correlation id declared
-        // at the top of POST) so the two never shadow each other.
-        const paypalRequestId = resolveIdempotencyKey(req, `create-order-${cart.id}-${value}-${currency}`, `pp-create-${cart.id}-${value}-${currency}`);
-        const ppResp = await (0, paypal_fetch_1.paypalFetch)(`${base}/v2/checkout/orders`, {
+        // Deterministic-per-(cart, amount, currency, address) idempotency key for
+        // the PayPal call. The amount/currency MUST be part of the key: PayPal
+        // replays the cached response for a reused PayPal-Request-Id, so a key
+        // derived from the cart id alone would return the ORIGINAL order (at the
+        // original total) when the buyer changes the cart and a fresh order is
+        // minted — silently re-charging the stale amount and defeating the
+        // staleness check above. The same goes for the shipping address now that
+        // it is part of the order. Kept distinct from `requestId` (the
+        // log/response correlation id declared at the top of POST) so the two
+        // never shadow each other.
+        const buildRequestId = (shipping) => {
+            const shippingKey = shipping ? `-${(0, order_context_1.shippingFingerprint)(shipping)}` : "";
+            return resolveIdempotencyKey(req, `create-order-${cart.id}-${value}-${currency}${shippingKey}`, `pp-create-${cart.id}-${value}-${currency}${shippingKey}`);
+        };
+        const sendCreateOrder = (shipping) => (0, paypal_fetch_1.paypalFetch)(`${base}/v2/checkout/orders`, {
             method: "POST",
             headers: {
                 Authorization: `Bearer ${accessToken}`,
                 "Content-Type": "application/json",
-                "PayPal-Request-Id": paypalRequestId,
+                "PayPal-Request-Id": buildRequestId(shipping),
                 "PayPal-Partner-Attribution-Id": partner_1.PAYPAL_PARTNER_ATTRIBUTION_ID,
             },
             body: JSON.stringify({
@@ -348,41 +457,71 @@ async function POST(req, res) {
                 purchase_units: [
                     {
                         reference_id: "default",
-                        // Set custom_id on the purchase unit (not just the order) so PayPal
-                        // propagates the cart id onto capture/refund webhook resources,
-                        // letting webhooks resolve the session directly without a scan.
+                        // custom_id belongs on the purchase unit (the order object has
+                        // no such field): PayPal copies it onto capture/refund webhook
+                        // resources, letting webhooks resolve the session directly
+                        // without a scan.
                         custom_id: cart.id,
                         invoice_id: invoiceId,
-                        ...(statementName ? { soft_descriptor: statementName.slice(0, 22) } : {}),
+                        ...(statementName
+                            ? { soft_descriptor: statementName.slice(0, 22) }
+                            : {}),
                         amount: {
                             currency_code: currency,
                             value,
                             ...(Object.keys(breakdown).length > 0 ? { breakdown } : {}),
                         },
-                        ...(finalPurchaseItems.length > 0 ? { items: finalPurchaseItems } : {}),
+                        ...(finalPurchaseItems.length > 0
+                            ? { items: finalPurchaseItems }
+                            : {}),
+                        ...(shipping ? { shipping } : {}),
                     },
                 ],
-                ...(threeDsMethod
+                payment_source: isCardPayment
                     ? {
-                        payment_source: {
-                            card: {
-                                attributes: {
-                                    verification: {
-                                        method: threeDsMethod,
+                        card: {
+                            ...(threeDsMethod
+                                ? {
+                                    attributes: {
+                                        verification: { method: threeDsMethod },
                                     },
-                                },
+                                }
+                                : {}),
+                            // Card orders only take the 3DS redirect URLs here; the rest
+                            // of experience_context (shipping_preference included) is a
+                            // PayPal-wallet concept.
+                            experience_context: {
+                                ...(returnUrl ? { return_url: returnUrl } : {}),
+                                ...(cancelUrl ? { cancel_url: cancelUrl } : {}),
                             },
                         },
                     }
-                    : {}),
-                custom_id: cart.id,
-                ...(Object.keys(applicationContext).length > 0
-                    ? { application_context: applicationContext }
-                    : {}),
+                    : {
+                        paypal: {
+                            experience_context: {
+                                ...experienceContext,
+                                ...(shipping
+                                    ? { shipping_preference: "SET_PROVIDED_ADDRESS" }
+                                    : {}),
+                            },
+                        },
+                    },
             }),
         });
-        const ppText = await ppResp.text();
+        let ppResp = await sendCreateOrder(paypalShipping);
+        let ppText = await ppResp.text();
         debugId = ppResp.headers.get("paypal-debug-id");
+        // PayPal validates a provided address and rejects ones it cannot use. An
+        // address problem must not cost the sale: create the order without it and
+        // let the buyer pick an address in PayPal, as before 1.3.9.
+        if (!ppResp.ok &&
+            paypalShipping &&
+            (0, order_context_1.isShippingAddressRejection)(ppResp.status, ppText)) {
+            logger.warn(`[paypal] create-order: PayPal rejected the shipping address (debug_id=${debugId ?? "n/a"}, request_id=${requestId}) — retrying without it: ${ppText.slice(0, 500)}`);
+            ppResp = await sendCreateOrder(null);
+            ppText = await ppResp.text();
+            debugId = ppResp.headers.get("paypal-debug-id");
+        }
         if (!ppResp.ok) {
             throw new Error(`PayPal create order error (${ppResp.status}): ${ppText}${debugId ? ` debug_id=${debugId}` : ""}`);
         }
@@ -392,6 +531,7 @@ async function POST(req, res) {
             await paypal.recordMetric("create_order_success");
         }
         catch {
+            // Metrics are best-effort; never fail the order because of them.
         }
         return res.json({ id: order.id });
     }
@@ -408,12 +548,15 @@ async function POST(req, res) {
             await paypal.recordMetric("create_order_failed");
         }
         catch {
+            // Audit/metric writes are best-effort.
         }
         const rawMessage = e?.message || "";
         const isCurrencyError = rawMessage.includes("PayPal does not support currency") ||
             rawMessage.includes("PayPal is configured for");
         const status = isCurrencyError ? 400 : 500;
-        const message = isCurrencyError ? rawMessage : "Failed to create PayPal order";
+        const message = isCurrencyError
+            ? rawMessage
+            : "Failed to create PayPal order";
         return res.status(status).json({ message, request_id: requestId });
     }
 }

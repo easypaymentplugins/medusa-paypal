@@ -1,6 +1,7 @@
 import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
 import type PayPalModuleService from "../../../../modules/paypal/service"
 
+/** GET /admin/paypal/onboarding-status — connection status for the active environment. */
 export async function GET(req: MedusaRequest, res: MedusaResponse) {
   try {
     const paypal = req.scope.resolve<PayPalModuleService>("paypal_onboarding")

@@ -89,9 +89,11 @@ function gcmDecrypt(key, ivB64, tagB64, ctB64) {
     ]);
     return plaintext.toString("utf8");
 }
+/** True when `PAYPAL_ENCRYPTION_KEY` is configured. */
 function isSecretEncryptionEnabled() {
     return getRawKey() !== null;
 }
+/** True when `value` carries one of the `enc:v*:` ciphertext prefixes. */
 function isEncrypted(value) {
     return (typeof value === "string" &&
         (value.startsWith(PREFIX_V2) || value.startsWith(PREFIX_V1)));
@@ -142,7 +144,10 @@ function encryptSecret(value) {
     const key = deriveV2Key(raw, salt);
     const iv = (0, crypto_1.randomBytes)(12);
     const cipher = (0, crypto_1.createCipheriv)("aes-256-gcm", bytes(key), bytes(iv));
-    const ciphertext = Buffer.concat([bytes(cipher.update(String(value), "utf8")), bytes(cipher.final())]);
+    const ciphertext = Buffer.concat([
+        bytes(cipher.update(String(value), "utf8")),
+        bytes(cipher.final()),
+    ]);
     const tag = cipher.getAuthTag();
     return `${PREFIX_V2}${salt.toString("base64")}:${iv.toString("base64")}:${tag.toString("base64")}:${ciphertext.toString("base64")}`;
 }

@@ -2,8 +2,30 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 const http_1 = require("@medusajs/framework/http");
 const rate_limit_1 = require("./utils/rate-limit");
+const request_logger_1 = require("./utils/request-logger");
 exports.default = (0, http_1.defineMiddlewares)({
     routes: [
+        // Opt-in request/response logging for the plugin's API routes. One catch-all
+        // per namespace is enough — every /store/paypal/*, /admin/paypal/* and
+        // /hooks/paypal/* request matches its namespace entry, and the logger
+        // de-dupes per request so overlapping matchers can't double-log. It is a
+        // pass-through unless logging is enabled in settings.
+        {
+            matcher: "/store/paypal/:path*",
+            middlewares: [(0, request_logger_1.createInboundLogger)()],
+        },
+        {
+            matcher: "/store/paypal-complete",
+            middlewares: [(0, request_logger_1.createInboundLogger)()],
+        },
+        {
+            matcher: "/admin/paypal/:path*",
+            middlewares: [(0, request_logger_1.createInboundLogger)()],
+        },
+        {
+            matcher: "/hooks/paypal/:path*",
+            middlewares: [(0, request_logger_1.createInboundLogger)()],
+        },
         {
             // Keep the exact bytes PayPal signed (`req.rawBody`) so webhook signature
             // verification hashes the original payload, not a re-serialized copy. This
@@ -55,8 +77,12 @@ exports.default = (0, http_1.defineMiddlewares)({
             middlewares: [(0, rate_limit_1.createRateLimiter)("paypal-complete")],
         },
         {
-            matcher: "/store/paypal/:path*",
-            middlewares: [],
+            // The config route is unauthenticated and (when card payments are on)
+            // mints a client token — cached now, but still worth capping so an
+            // anonymous flood can't hammer the DB/settings reads behind it.
+            matcher: "/store/paypal/config",
+            method: ["GET"],
+            middlewares: [(0, rate_limit_1.createRateLimiter)("config")],
         },
     ],
 });

@@ -1,7 +1,7 @@
 import { jsx, jsxs, Fragment } from "react/jsx-runtime";
 import { defineRouteConfig } from "@medusajs/admin-sdk";
 import { Navigate, useLocation, Link } from "react-router-dom";
-import { useEffect, useState, useRef, useCallback, useMemo, useLayoutEffect } from "react";
+import React, { useEffect, useState, useRef, useCallback, useMemo, useLayoutEffect } from "react";
 const config$1 = defineRouteConfig({
   label: "PayPal"
 });
@@ -58,7 +58,14 @@ function FieldRow({
 }) {
   return /* @__PURE__ */ jsxs("div", { className: "grid grid-cols-12 items-start gap-4 py-3", children: [
     /* @__PURE__ */ jsxs("div", { className: "col-span-12 md:col-span-4", children: [
-      htmlFor ? /* @__PURE__ */ jsx("label", { htmlFor, className: "text-sm font-medium text-ui-fg-base", children: label }) : /* @__PURE__ */ jsx("div", { className: "text-sm font-medium text-ui-fg-base", children: label }),
+      htmlFor ? /* @__PURE__ */ jsx(
+        "label",
+        {
+          htmlFor,
+          className: "text-sm font-medium text-ui-fg-base",
+          children: label
+        }
+      ) : /* @__PURE__ */ jsx("div", { className: "text-sm font-medium text-ui-fg-base", children: label }),
       hint ? /* @__PURE__ */ jsx("div", { className: "mt-1 text-xs text-ui-fg-subtle", children: hint }) : null
     ] }),
     /* @__PURE__ */ jsx("div", { className: "col-span-12 md:col-span-8", children })
@@ -83,7 +90,15 @@ function Toast({ toast, onClose }) {
       role: isSuccess ? "status" : "alert",
       "aria-live": isSuccess ? "polite" : "assertive",
       children: /* @__PURE__ */ jsxs("div", { className: "flex items-start gap-3", children: [
-        /* @__PURE__ */ jsx("div", { className: ["mt-0.5 h-2.5 w-2.5 rounded-full", isSuccess ? "bg-emerald-500" : "bg-rose-500"].join(" ") }),
+        /* @__PURE__ */ jsx(
+          "div",
+          {
+            className: [
+              "mt-0.5 h-2.5 w-2.5 rounded-full",
+              isSuccess ? "bg-emerald-500" : "bg-rose-500"
+            ].join(" ")
+          }
+        ),
         /* @__PURE__ */ jsx("div", { className: "flex-1 text-sm text-ui-fg-base", children: toast.message }),
         /* @__PURE__ */ jsx(
           "button",
@@ -121,8 +136,14 @@ async function adminFetch(path, opts = {}) {
   });
   const text = await res.text().catch(() => "");
   if (!res.ok) {
-    if (res.status === 401) throw new Error("Unauthorized (401) - session may have expired. Please reload and log in again.");
-    if (res.status === 403) throw new Error("Forbidden (403) - you do not have permission to perform this action.");
+    if (res.status === 401)
+      throw new Error(
+        "Unauthorized (401) - session may have expired. Please reload and log in again."
+      );
+    if (res.status === 403)
+      throw new Error(
+        "Forbidden (403) - you do not have permission to perform this action."
+      );
     throw new Error(text || `Request failed with status ${res.status}`);
   }
   if (!text) return {};
@@ -134,25 +155,87 @@ async function adminFetch(path, opts = {}) {
 }
 const DEFAULT_FORM$1 = {
   paymentAction: "capture",
-  brandName: "PayPal",
-  landingPage: "no_preference",
+  brandName: "",
+  landingPage: "login",
   requireInstantPayment: false,
   sendItemDetails: true,
+  sendShippingAddress: true,
   invoicePrefix: "PP-",
-  creditCardStatementName: "PayPal"
+  creditCardStatementName: "",
+  debugLogging: false
 };
+function isPlaceholderName(value) {
+  return typeof value === "string" && value.trim().toLowerCase() === "paypal";
+}
 function mergeWithDefaults$1(saved) {
   if (!saved) return { ...DEFAULT_FORM$1 };
-  const entries = Object.entries(saved).filter(([, value]) => value !== void 0);
-  return { ...DEFAULT_FORM$1, ...Object.fromEntries(entries) };
+  const entries = Object.entries(saved).filter(
+    ([, value]) => value !== void 0
+  );
+  const merged = {
+    ...DEFAULT_FORM$1,
+    ...Object.fromEntries(entries)
+  };
+  if (merged.landingPage !== "billing") merged.landingPage = "login";
+  if (isPlaceholderName(merged.brandName)) merged.brandName = "";
+  if (isPlaceholderName(merged.creditCardStatementName)) {
+    merged.creditCardStatementName = "";
+  }
+  return merged;
 }
 function AdditionalSettingsTab() {
-  const [form, setForm] = useState(() => ({ ...DEFAULT_FORM$1 }));
+  const [form, setForm] = useState(() => ({
+    ...DEFAULT_FORM$1
+  }));
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [downloading, setDownloading] = useState(false);
   const [toast, setToast] = useState(null);
   const didInit = useRef(false);
   const dismissToast = useCallback(() => setToast(null), []);
+  async function onDownloadLog() {
+    var _a;
+    try {
+      setDownloading(true);
+      setToast(null);
+      const headers = { Accept: "text/plain" };
+      if (typeof window !== "undefined") {
+        const token = (_a = window.__medusa__) == null ? void 0 : _a.token;
+        if (token) headers["Authorization"] = `Bearer ${token}`;
+      }
+      const res = await fetch("/admin/paypal/logs?download=1", {
+        headers,
+        credentials: "include"
+      });
+      if (!res.ok) {
+        if (res.status === 404) {
+          throw new Error(
+            "No log file yet. Enable logging, run a test transaction, then download."
+          );
+        }
+        throw new Error(`Download failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const dispo = res.headers.get("Content-Disposition") || "";
+      const match = dispo.match(/filename="?([^"]+)"?/);
+      const filename = (match == null ? void 0 : match[1]) || "paypal-requests.log";
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      setToast({
+        kind: "error",
+        message: e instanceof Error ? e.message : "Failed to download log"
+      });
+    } finally {
+      setDownloading(false);
+    }
+  }
   useEffect(() => {
     if (didInit.current) return;
     didInit.current = true;
@@ -162,7 +245,8 @@ function AdditionalSettingsTab() {
         const json = await adminFetch("/admin/paypal/settings");
         const payload = (json == null ? void 0 : json.data) ?? json;
         const saved = payload == null ? void 0 : payload.additional_settings;
-        if (saved && typeof saved === "object") setForm(mergeWithDefaults$1(saved));
+        if (saved && typeof saved === "object")
+          setForm(mergeWithDefaults$1(saved));
       } catch {
       } finally {
         setLoading(false);
@@ -173,13 +257,21 @@ function AdditionalSettingsTab() {
     try {
       setSaving(true);
       setToast(null);
-      const json = await adminFetch("/admin/paypal/settings", { method: "POST", body: { additional_settings: form } });
+      const json = await adminFetch("/admin/paypal/settings", {
+        method: "POST",
+        body: {
+          additional_settings: form
+        }
+      });
       const payload = (json == null ? void 0 : json.data) ?? json;
       const saved = payload == null ? void 0 : payload.additional_settings;
       if (saved && typeof saved === "object") setForm(mergeWithDefaults$1(saved));
       setToast({ kind: "success", message: "Settings saved" });
     } catch (e) {
-      setToast({ kind: "error", message: e instanceof Error ? e.message : "Failed to save settings" });
+      setToast({
+        kind: "error",
+        message: e instanceof Error ? e.message : "Failed to save settings"
+      });
     } finally {
       setSaving(false);
     }
@@ -194,34 +286,265 @@ function AdditionalSettingsTab() {
         title: "Additional Settings",
         description: "These settings control checkout behavior and PayPal experience.",
         right: /* @__PURE__ */ jsxs("div", { className: "flex items-center gap-3", children: [
-          /* @__PURE__ */ jsx("button", { type: "button", onClick: onSave, disabled: saving || loading, className: "transition-fg relative inline-flex w-fit items-center justify-center overflow-hidden rounded-md outline-none shadow-buttons-neutral text-ui-fg-base bg-ui-button-neutral after:transition-fg after:absolute after:inset-0 after:content-[''] after:button-neutral-gradient hover:bg-ui-button-neutral-hover hover:after:button-neutral-hover-gradient active:bg-ui-button-neutral-pressed active:after:button-neutral-pressed-gradient focus-visible:shadow-buttons-neutral-focus disabled:bg-ui-bg-disabled disabled:border-ui-border-base disabled:text-ui-fg-disabled disabled:shadow-buttons-neutral disabled:after:hidden txt-compact-small-plus px-3 py-1.5", children: saving ? "Saving..." : "Save settings" }),
+          /* @__PURE__ */ jsx(
+            "button",
+            {
+              type: "button",
+              onClick: onSave,
+              disabled: saving || loading,
+              className: "transition-fg relative inline-flex w-fit items-center justify-center overflow-hidden rounded-md outline-none shadow-buttons-neutral text-ui-fg-base bg-ui-button-neutral after:transition-fg after:absolute after:inset-0 after:content-[''] after:button-neutral-gradient hover:bg-ui-button-neutral-hover hover:after:button-neutral-hover-gradient active:bg-ui-button-neutral-pressed active:after:button-neutral-pressed-gradient focus-visible:shadow-buttons-neutral-focus disabled:bg-ui-bg-disabled disabled:border-ui-border-base disabled:text-ui-fg-disabled disabled:shadow-buttons-neutral disabled:after:hidden txt-compact-small-plus px-3 py-1.5",
+              children: saving ? "Saving..." : "Save settings"
+            }
+          ),
           loading ? /* @__PURE__ */ jsx("span", { className: "text-sm text-ui-fg-subtle", children: "Loading…" }) : null
         ] }),
         children: /* @__PURE__ */ jsxs("div", { className: "divide-y divide-ui-border-base", children: [
-          /* @__PURE__ */ jsx(FieldRow, { label: "Payment action", htmlFor: "as-payment-action", children: /* @__PURE__ */ jsxs("select", { id: "as-payment-action", value: form.paymentAction, onChange: (e) => setForm((p) => ({ ...p, paymentAction: e.target.value })), className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive", children: [
-            /* @__PURE__ */ jsx("option", { value: "capture", children: "Capture" }),
-            /* @__PURE__ */ jsx("option", { value: "authorize", children: "Authorize" })
-          ] }) }),
-          /* @__PURE__ */ jsx(FieldRow, { label: "Brand Name", htmlFor: "as-brand-name", children: /* @__PURE__ */ jsx("input", { id: "as-brand-name", value: form.brandName, onChange: (e) => setForm((p) => ({ ...p, brandName: e.target.value })), className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive", placeholder: "PayPal" }) }),
-          /* @__PURE__ */ jsx(FieldRow, { label: "Landing Page", htmlFor: "as-landing-page", children: /* @__PURE__ */ jsxs("select", { id: "as-landing-page", value: form.landingPage, onChange: (e) => setForm((p) => ({ ...p, landingPage: e.target.value })), className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive", children: [
-            /* @__PURE__ */ jsx("option", { value: "no_preference", children: "No Preference" }),
-            /* @__PURE__ */ jsx("option", { value: "login", children: "Login" }),
-            /* @__PURE__ */ jsx("option", { value: "billing", children: "Billing" })
-          ] }) }),
+          /* @__PURE__ */ jsx(FieldRow, { label: "Payment action", htmlFor: "as-payment-action", children: /* @__PURE__ */ jsxs(
+            "select",
+            {
+              id: "as-payment-action",
+              value: form.paymentAction,
+              onChange: (e) => setForm((p) => ({
+                ...p,
+                paymentAction: e.target.value
+              })),
+              className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive",
+              children: [
+                /* @__PURE__ */ jsx("option", { value: "capture", children: "Capture" }),
+                /* @__PURE__ */ jsx("option", { value: "authorize", children: "Authorize" })
+              ]
+            }
+          ) }),
+          /* @__PURE__ */ jsx(
+            FieldRow,
+            {
+              label: "Brand Name",
+              htmlFor: "as-brand-name",
+              hint: "The business name customers see in the PayPal checkout. Leave empty to use your store's name.",
+              children: /* @__PURE__ */ jsx(
+                "input",
+                {
+                  id: "as-brand-name",
+                  value: form.brandName,
+                  onChange: (e) => setForm((p) => ({ ...p, brandName: e.target.value })),
+                  className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive",
+                  placeholder: "Your store name"
+                }
+              )
+            }
+          ),
+          /* @__PURE__ */ jsx(FieldRow, { label: "Landing Page", htmlFor: "as-landing-page", children: /* @__PURE__ */ jsxs(
+            "select",
+            {
+              id: "as-landing-page",
+              value: form.landingPage,
+              onChange: (e) => setForm((p) => ({
+                ...p,
+                landingPage: e.target.value
+              })),
+              className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive",
+              children: [
+                /* @__PURE__ */ jsx("option", { value: "login", children: "Login (PayPal account)" }),
+                /* @__PURE__ */ jsx("option", { value: "billing", children: "Guest checkout (card form)" })
+              ]
+            }
+          ) }),
           /* @__PURE__ */ jsx(FieldRow, { label: "Instant Payments", children: /* @__PURE__ */ jsxs("label", { className: "inline-flex items-center gap-2", children: [
-            /* @__PURE__ */ jsx("input", { type: "checkbox", checked: form.requireInstantPayment, onChange: (e) => setForm((p) => ({ ...p, requireInstantPayment: e.target.checked })), className: "h-4 w-4 rounded border-ui-border-base" }),
+            /* @__PURE__ */ jsx(
+              "input",
+              {
+                type: "checkbox",
+                checked: form.requireInstantPayment,
+                onChange: (e) => setForm((p) => ({
+                  ...p,
+                  requireInstantPayment: e.target.checked
+                })),
+                className: "h-4 w-4 rounded border-ui-border-base"
+              }
+            ),
             /* @__PURE__ */ jsx("span", { className: "text-sm text-ui-fg-base", children: "Require Instant Payment" })
           ] }) }),
-          /* @__PURE__ */ jsx(FieldRow, { label: "Send Item Details", hint: "Include all line item details in the payment request to PayPal so that they can be seen from the PayPal transaction details page.", children: /* @__PURE__ */ jsxs("label", { className: "inline-flex items-center gap-2", children: [
-            /* @__PURE__ */ jsx("input", { type: "checkbox", checked: form.sendItemDetails, onChange: (e) => setForm((p) => ({ ...p, sendItemDetails: e.target.checked })), className: "h-4 w-4 rounded border-ui-border-base" }),
-            /* @__PURE__ */ jsx("span", { className: "text-sm text-ui-fg-base", children: "Send line item details to PayPal" })
-          ] }) }),
-          /* @__PURE__ */ jsx(FieldRow, { label: "Invoice prefix", htmlFor: "as-invoice-prefix", children: /* @__PURE__ */ jsx("input", { id: "as-invoice-prefix", value: form.invoicePrefix, onChange: (e) => setForm((p) => ({ ...p, invoicePrefix: e.target.value })), className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive", placeholder: "PP-" }) }),
-          /* @__PURE__ */ jsx(FieldRow, { label: "Credit Card Statement Name", htmlFor: "as-cc-statement", children: /* @__PURE__ */ jsx("input", { id: "as-cc-statement", value: form.creditCardStatementName, onChange: (e) => setForm((p) => ({ ...p, creditCardStatementName: e.target.value })), className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive", placeholder: "PayPal" }) })
+          /* @__PURE__ */ jsx(
+            FieldRow,
+            {
+              label: "Send Item Details",
+              hint: "Include all line item details in the payment request to PayPal so that they can be seen from the PayPal transaction details page.",
+              children: /* @__PURE__ */ jsxs("label", { className: "inline-flex items-center gap-2", children: [
+                /* @__PURE__ */ jsx(
+                  "input",
+                  {
+                    type: "checkbox",
+                    checked: form.sendItemDetails,
+                    onChange: (e) => setForm((p) => ({
+                      ...p,
+                      sendItemDetails: e.target.checked
+                    })),
+                    className: "h-4 w-4 rounded border-ui-border-base"
+                  }
+                ),
+                /* @__PURE__ */ jsx("span", { className: "text-sm text-ui-fg-base", children: "Send line item details to PayPal" })
+              ] })
+            }
+          ),
+          /* @__PURE__ */ jsx(
+            FieldRow,
+            {
+              label: "Send Shipping Address",
+              hint: "Send the shipping address the customer entered at checkout to PayPal, so PayPal shows that address instead of the ones saved on the customer's PayPal account. Needed for PayPal Seller Protection.",
+              children: /* @__PURE__ */ jsxs("label", { className: "inline-flex items-center gap-2", children: [
+                /* @__PURE__ */ jsx(
+                  "input",
+                  {
+                    type: "checkbox",
+                    checked: form.sendShippingAddress,
+                    onChange: (e) => setForm((p) => ({
+                      ...p,
+                      sendShippingAddress: e.target.checked
+                    })),
+                    className: "h-4 w-4 rounded border-ui-border-base"
+                  }
+                ),
+                /* @__PURE__ */ jsx("span", { className: "text-sm text-ui-fg-base", children: "Send the checkout shipping address to PayPal" })
+              ] })
+            }
+          ),
+          /* @__PURE__ */ jsx(FieldRow, { label: "Invoice prefix", htmlFor: "as-invoice-prefix", children: /* @__PURE__ */ jsx(
+            "input",
+            {
+              id: "as-invoice-prefix",
+              value: form.invoicePrefix,
+              onChange: (e) => setForm((p) => ({ ...p, invoicePrefix: e.target.value })),
+              className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive",
+              placeholder: "PP-"
+            }
+          ) }),
+          /* @__PURE__ */ jsx(
+            FieldRow,
+            {
+              label: "Credit Card Statement Name",
+              htmlFor: "as-cc-statement",
+              hint: "Shown on the customer's card statement (up to 22 characters). Leave empty to use the name on your PayPal account.",
+              children: /* @__PURE__ */ jsx(
+                "input",
+                {
+                  id: "as-cc-statement",
+                  value: form.creditCardStatementName,
+                  onChange: (e) => setForm((p) => ({
+                    ...p,
+                    creditCardStatementName: e.target.value
+                  })),
+                  className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive",
+                  placeholder: "Your business name",
+                  maxLength: 22
+                }
+              )
+            }
+          )
         ] })
+      }
+    ),
+    /* @__PURE__ */ jsx(
+      SectionCard,
+      {
+        title: "Integration logging (PayPal review)",
+        description: "Write every PayPal API request/response and plugin API request/response to a log file you can download and send to PayPal for integration approval. Credentials (auth tokens, client secrets, card fields) are redacted; the BN code is kept. Keep this OFF in normal production use.",
+        right: /* @__PURE__ */ jsx("div", { className: "flex items-center gap-3", children: /* @__PURE__ */ jsx(
+          "button",
+          {
+            type: "button",
+            onClick: onDownloadLog,
+            disabled: downloading,
+            className: "transition-fg relative inline-flex w-fit items-center justify-center overflow-hidden rounded-md outline-none shadow-buttons-neutral text-ui-fg-base bg-ui-button-neutral after:transition-fg after:absolute after:inset-0 after:content-[''] after:button-neutral-gradient hover:bg-ui-button-neutral-hover hover:after:button-neutral-hover-gradient active:bg-ui-button-neutral-pressed active:after:button-neutral-pressed-gradient focus-visible:shadow-buttons-neutral-focus disabled:bg-ui-bg-disabled disabled:border-ui-border-base disabled:text-ui-fg-disabled disabled:shadow-buttons-neutral disabled:after:hidden txt-compact-small-plus px-3 py-1.5",
+            children: downloading ? "Preparing…" : "Download log"
+          }
+        ) }),
+        children: /* @__PURE__ */ jsx("div", { className: "divide-y divide-ui-border-base", children: /* @__PURE__ */ jsx(
+          FieldRow,
+          {
+            label: "Request/response logging",
+            hint: "When enabled, the plugin appends each request and response to .medusa/paypal-logs/paypal-requests-YYYY-MM-DD.log in your project (path configurable via PAYPAL_LOG_DIR). Remember to save after toggling.",
+            children: /* @__PURE__ */ jsxs("label", { className: "inline-flex items-center gap-2", children: [
+              /* @__PURE__ */ jsx(
+                "input",
+                {
+                  type: "checkbox",
+                  checked: form.debugLogging,
+                  onChange: (e) => setForm((p) => ({
+                    ...p,
+                    debugLogging: e.target.checked
+                  })),
+                  className: "h-4 w-4 rounded border-ui-border-base"
+                }
+              ),
+              /* @__PURE__ */ jsx("span", { className: "text-sm text-ui-fg-base", children: "Enable request/response log file" })
+            ] })
+          }
+        ) })
       }
     )
   ] }) });
+}
+const URL_RE = /(https?:\/\/[^\s]+[^\s.,!?])/g;
+function NoticeText({ message }) {
+  const parts = message.split(URL_RE);
+  return /* @__PURE__ */ jsx(Fragment, { children: parts.map(
+    (part, i) => /^https?:\/\//.test(part) ? /* @__PURE__ */ jsx(
+      "a",
+      {
+        href: part,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        className: "underline",
+        children: part
+      },
+      i
+    ) : /* @__PURE__ */ jsx(React.Fragment, { children: part }, i)
+  ) });
+}
+function MerchantStatusNotices({
+  environment,
+  only,
+  reloadKey
+}) {
+  const [notices, setNotices] = useState([]);
+  useEffect(() => {
+    let cancelled = false;
+    setNotices([]);
+    (async () => {
+      try {
+        const json = await adminFetch(
+          "/admin/paypal/merchant-status",
+          environment ? { query: { environment } } : {}
+        );
+        if (cancelled) return;
+        setNotices(Array.isArray(json == null ? void 0 : json.notices) ? json.notices : []);
+      } catch {
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [environment, reloadKey]);
+  const visible = only ? notices.filter((notice) => only.includes(notice.code)) : notices;
+  if (visible.length === 0) return null;
+  return /* @__PURE__ */ jsx("div", { className: "flex flex-col gap-2", "data-testid": "paypal-merchant-notices", children: visible.map((notice) => /* @__PURE__ */ jsx(
+    "div",
+    {
+      role: "alert",
+      className: "rounded border p-3 text-sm",
+      style: notice.level === "error" ? {
+        background: "#fef2f2",
+        borderColor: "#fecaca",
+        color: "#b91c1c"
+      } : {
+        background: "#fffbeb",
+        borderColor: "#fde68a",
+        color: "#92400e"
+      },
+      children: /* @__PURE__ */ jsx(NoticeText, { message: notice.message })
+    },
+    notice.code
+  )) });
 }
 const DEFAULT_FORM = {
   enabled: true,
@@ -230,17 +553,36 @@ const DEFAULT_FORM = {
 };
 function mergeWithDefaults(saved) {
   if (!saved) return { ...DEFAULT_FORM };
-  const entries = Object.entries(saved).filter(([, value]) => value !== void 0);
-  return { ...DEFAULT_FORM, ...Object.fromEntries(entries) };
+  const entries = Object.entries(saved).filter(
+    ([, value]) => value !== void 0
+  );
+  return {
+    ...DEFAULT_FORM,
+    ...Object.fromEntries(entries)
+  };
 }
 const THREE_DS_OPTIONS = [
-  { value: "when_required", label: "3D Secure when required", hint: "Triggers 3DS only when the card / issuer requires it." },
-  { value: "sli", label: "3D Secure (SCA) / liability shift (recommended)", hint: "Attempts to optimize for liability shift while remaining compliant." },
-  { value: "always", label: "Always request 3D Secure", hint: "Forces 3DS challenge whenever possible (may reduce conversion)." }
+  {
+    value: "when_required",
+    label: "3D Secure when required",
+    hint: "Triggers 3DS only when the card / issuer requires it."
+  },
+  {
+    value: "sli",
+    label: "3D Secure (SCA) / liability shift (recommended)",
+    hint: "Attempts to optimize for liability shift while remaining compliant."
+  },
+  {
+    value: "always",
+    label: "Always request 3D Secure",
+    hint: "Forces 3DS challenge whenever possible (may reduce conversion)."
+  }
 ];
 function AdvancedCardPaymentsTab() {
   var _a, _b;
-  const [form, setForm] = useState(() => ({ ...DEFAULT_FORM }));
+  const [form, setForm] = useState(() => ({
+    ...DEFAULT_FORM
+  }));
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState(null);
@@ -255,7 +597,8 @@ function AdvancedCardPaymentsTab() {
         const json = await adminFetch("/admin/paypal/settings");
         const payload = (json == null ? void 0 : json.data) ?? json;
         const saved = payload == null ? void 0 : payload.advanced_card_payments;
-        if (saved && typeof saved === "object") setForm(mergeWithDefaults(saved));
+        if (saved && typeof saved === "object")
+          setForm(mergeWithDefaults(saved));
       } catch {
       } finally {
         setLoading(false);
@@ -267,14 +610,19 @@ function AdvancedCardPaymentsTab() {
       setSaving(true);
       const json = await adminFetch("/admin/paypal/settings", {
         method: "POST",
-        body: { advanced_card_payments: form }
+        body: {
+          advanced_card_payments: form
+        }
       });
       const payload = (json == null ? void 0 : json.data) ?? json;
       const saved = payload == null ? void 0 : payload.advanced_card_payments;
       if (saved && typeof saved === "object") setForm(mergeWithDefaults(saved));
       setToast({ kind: "success", message: "Settings saved" });
     } catch (e) {
-      setToast({ kind: "error", message: (e instanceof Error ? e.message : "") || "Failed to save settings." });
+      setToast({
+        kind: "error",
+        message: (e instanceof Error ? e.message : "") || "Failed to save settings."
+      });
     } finally {
       setSaving(false);
     }
@@ -283,40 +631,143 @@ function AdvancedCardPaymentsTab() {
     /* @__PURE__ */ jsx("div", { className: "flex items-start justify-between gap-4", children: /* @__PURE__ */ jsx("div", { children: /* @__PURE__ */ jsx("h1", { className: "text-xl font-semibold text-ui-fg-base", children: "PayPal Gateway By Easy Payment" }) }) }),
     /* @__PURE__ */ jsx(PayPalTabs, {}),
     /* @__PURE__ */ jsx(Toast, { toast, onClose: dismissToast }),
+    /* @__PURE__ */ jsx(MerchantStatusNotices, { only: ["card_payments_not_enabled"] }),
     /* @__PURE__ */ jsx(
       SectionCard,
       {
         title: "Advanced Card Payments",
         description: "Control card checkout settings and 3D Secure behavior.",
         right: /* @__PURE__ */ jsxs("div", { className: "flex items-center gap-3", children: [
-          /* @__PURE__ */ jsx("button", { type: "button", onClick: onSave, disabled: saving || loading, className: "transition-fg relative inline-flex w-fit items-center justify-center overflow-hidden rounded-md outline-none shadow-buttons-neutral text-ui-fg-base bg-ui-button-neutral after:transition-fg after:absolute after:inset-0 after:content-[''] after:button-neutral-gradient hover:bg-ui-button-neutral-hover hover:after:button-neutral-hover-gradient active:bg-ui-button-neutral-pressed active:after:button-neutral-pressed-gradient focus-visible:shadow-buttons-neutral-focus disabled:bg-ui-bg-disabled disabled:border-ui-border-base disabled:text-ui-fg-disabled disabled:shadow-buttons-neutral disabled:after:hidden txt-compact-small-plus px-3 py-1.5", children: saving ? "Saving..." : "Save settings" }),
+          /* @__PURE__ */ jsx(
+            "button",
+            {
+              type: "button",
+              onClick: onSave,
+              disabled: saving || loading,
+              className: "transition-fg relative inline-flex w-fit items-center justify-center overflow-hidden rounded-md outline-none shadow-buttons-neutral text-ui-fg-base bg-ui-button-neutral after:transition-fg after:absolute after:inset-0 after:content-[''] after:button-neutral-gradient hover:bg-ui-button-neutral-hover hover:after:button-neutral-hover-gradient active:bg-ui-button-neutral-pressed active:after:button-neutral-pressed-gradient focus-visible:shadow-buttons-neutral-focus disabled:bg-ui-bg-disabled disabled:border-ui-border-base disabled:text-ui-fg-disabled disabled:shadow-buttons-neutral disabled:after:hidden txt-compact-small-plus px-3 py-1.5",
+              children: saving ? "Saving..." : "Save settings"
+            }
+          ),
           loading ? /* @__PURE__ */ jsx("span", { className: "text-sm text-ui-fg-subtle", children: "Loading…" }) : null
         ] }),
         children: /* @__PURE__ */ jsxs("div", { className: "divide-y divide-ui-border-base", children: [
           /* @__PURE__ */ jsx(FieldRow, { label: "Enable/Disable", children: /* @__PURE__ */ jsxs("label", { className: "inline-flex items-center gap-2", children: [
-            /* @__PURE__ */ jsx("input", { type: "checkbox", checked: form.enabled, onChange: (e) => setForm((p) => ({ ...p, enabled: e.target.checked })), className: "h-4 w-4 rounded border-ui-border-base" }),
+            /* @__PURE__ */ jsx(
+              "input",
+              {
+                type: "checkbox",
+                checked: form.enabled,
+                onChange: (e) => setForm((p) => ({ ...p, enabled: e.target.checked })),
+                className: "h-4 w-4 rounded border-ui-border-base"
+              }
+            ),
             /* @__PURE__ */ jsx("span", { className: "text-sm text-ui-fg-base", children: "Enable Advanced Credit/Debit Card" })
           ] }) }),
-          /* @__PURE__ */ jsx(FieldRow, { label: "Title", htmlFor: "acp-title", children: /* @__PURE__ */ jsx("input", { id: "acp-title", value: form.title, onChange: (e) => setForm((p) => ({ ...p, title: e.target.value })), className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive", placeholder: "Credit or Debit Card" }) }),
-          /* @__PURE__ */ jsx(FieldRow, { label: "Contingency for 3D Secure", hint: "Choose when 3D Secure should be triggered during card payments.", htmlFor: "acp-threeds", children: /* @__PURE__ */ jsxs("div", { className: "flex flex-col gap-2", children: [
-            /* @__PURE__ */ jsx("select", { id: "acp-threeds", value: form.threeDS, onChange: (e) => setForm((p) => ({ ...p, threeDS: e.target.value })), className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive", children: THREE_DS_OPTIONS.map((o) => /* @__PURE__ */ jsx("option", { value: o.value, children: o.label }, o.value)) }),
-            ((_a = THREE_DS_OPTIONS.find((o) => o.value === form.threeDS)) == null ? void 0 : _a.hint) ? /* @__PURE__ */ jsx("div", { className: "text-xs text-ui-fg-subtle", children: (_b = THREE_DS_OPTIONS.find((o) => o.value === form.threeDS)) == null ? void 0 : _b.hint }) : null
-          ] }) })
+          /* @__PURE__ */ jsx(FieldRow, { label: "Title", htmlFor: "acp-title", children: /* @__PURE__ */ jsx(
+            "input",
+            {
+              id: "acp-title",
+              value: form.title,
+              onChange: (e) => setForm((p) => ({ ...p, title: e.target.value })),
+              className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive",
+              placeholder: "Credit or Debit Card"
+            }
+          ) }),
+          /* @__PURE__ */ jsx(
+            FieldRow,
+            {
+              label: "Contingency for 3D Secure",
+              hint: "Choose when 3D Secure should be triggered during card payments.",
+              htmlFor: "acp-threeds",
+              children: /* @__PURE__ */ jsxs("div", { className: "flex flex-col gap-2", children: [
+                /* @__PURE__ */ jsx(
+                  "select",
+                  {
+                    id: "acp-threeds",
+                    value: form.threeDS,
+                    onChange: (e) => setForm((p) => ({
+                      ...p,
+                      threeDS: e.target.value
+                    })),
+                    className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive",
+                    children: THREE_DS_OPTIONS.map((o) => /* @__PURE__ */ jsx("option", { value: o.value, children: o.label }, o.value))
+                  }
+                ),
+                ((_a = THREE_DS_OPTIONS.find((o) => o.value === form.threeDS)) == null ? void 0 : _a.hint) ? /* @__PURE__ */ jsx("div", { className: "text-xs text-ui-fg-subtle", children: (_b = THREE_DS_OPTIONS.find((o) => o.value === form.threeDS)) == null ? void 0 : _b.hint }) : null
+              ] })
+            }
+          )
         ] })
       }
     )
   ] }) });
 }
-function PayPalApplePayPage() {
-  return /* @__PURE__ */ jsx(Navigate, { to: "/settings/paypal/connection", replace: true });
-}
-function PayPalGooglePayPage() {
-  return /* @__PURE__ */ jsx(Navigate, { to: "/settings/paypal/connection", replace: true });
-}
 const config = defineRouteConfig({
   label: "PayPal Connection"
 });
+const SESSION_EXPIRED_MESSAGE = "Your admin session has expired. Reload this page and log in again.";
+function describeFailure(status, body, fallback) {
+  var _a;
+  if (status === 401) return SESSION_EXPIRED_MESSAGE;
+  try {
+    const message = (_a = JSON.parse(body)) == null ? void 0 : _a.message;
+    if (typeof message === "string" && message.trim()) return message.trim();
+  } catch {
+  }
+  const text = body.trim();
+  return text && !text.startsWith("<") ? text.slice(0, 300) : fallback;
+}
 const PARTNER_JS_URL = "https://www.paypal.com/webapps/merchantboarding/js/lib/lightbox/partner.js";
+const PARTNER_SCRIPT_ID = "paypal-partner-js";
+const PARTNER_HELPER_SCRIPT_IDS = [
+  "rampConfig-js",
+  "signup-js",
+  "zoidMiniBrowser-js"
+];
+const MINI_BROWSER_POLL_MS = 50;
+const MINI_BROWSER_POLL_ATTEMPTS = 200;
+function getMiniBrowser() {
+  var _a, _b;
+  const signup = (_b = (_a = window.PAYPAL) == null ? void 0 : _a.apps) == null ? void 0 : _b.Signup;
+  return (signup == null ? void 0 : signup.MiniBrowser) || (signup == null ? void 0 : signup.miniBrowser);
+}
+function isMiniBrowserReady() {
+  const mb = getMiniBrowser();
+  return typeof (mb == null ? void 0 : mb.startFlow) === "function" || !!(mb == null ? void 0 : mb.component);
+}
+let miniBrowserLoad = null;
+function loadMiniBrowser() {
+  if (isMiniBrowserReady()) return Promise.resolve(true);
+  if (miniBrowserLoad) return miniBrowserLoad;
+  miniBrowserLoad = new Promise((resolve) => {
+    var _a;
+    for (const id of [PARTNER_SCRIPT_ID, ...PARTNER_HELPER_SCRIPT_IDS]) {
+      (_a = document.getElementById(id)) == null ? void 0 : _a.remove();
+    }
+    const script = document.createElement("script");
+    script.id = PARTNER_SCRIPT_ID;
+    script.src = PARTNER_JS_URL;
+    script.async = true;
+    document.head.appendChild(script);
+    let attempts = 0;
+    const poll = () => {
+      if (isMiniBrowserReady()) {
+        miniBrowserLoad = null;
+        resolve(true);
+        return;
+      }
+      attempts++;
+      if (attempts >= MINI_BROWSER_POLL_ATTEMPTS) {
+        miniBrowserLoad = null;
+        resolve(false);
+        return;
+      }
+      setTimeout(poll, MINI_BROWSER_POLL_MS);
+    };
+    poll();
+  });
+  return miniBrowserLoad;
+}
 const SERVICE_URL = "/admin/paypal/onboarding-link";
 const CACHE_PREFIX = "pp_onboard_cache";
 const CACHE_EXPIRY = 6 * 60 * 60 * 1e3;
@@ -341,7 +792,10 @@ function readCachedUrl(env) {
 }
 function writeCachedUrl(env, url) {
   try {
-    localStorage.setItem(cacheKeyFor(env), JSON.stringify({ url, ts: Date.now() }));
+    localStorage.setItem(
+      cacheKeyFor(env),
+      JSON.stringify({ url, ts: Date.now() })
+    );
   } catch {
   }
 }
@@ -373,6 +827,9 @@ function PayPalConnectionPage() {
   const runIdRef = useRef(0);
   const currentRunId = useRef(0);
   const completedRef = useRef(false);
+  const boundButtonsRef = useRef(
+    /* @__PURE__ */ new WeakMap()
+  );
   const envRef = useRef(env);
   envRef.current = env;
   const pollTimerRef = useRef(null);
@@ -469,7 +926,13 @@ function PayPalConnectionPage() {
         });
         if (!res.ok) {
           const txt = await res.text().catch(() => "");
-          throw new Error(txt || `Onboarding exchange failed (${res.status})`);
+          throw new Error(
+            describeFailure(
+              res.status,
+              txt,
+              `Onboarding exchange failed (${res.status})`
+            )
+          );
         }
         closeMiniBrowser();
         clearCachedUrl(activeEnv);
@@ -496,39 +959,28 @@ function PayPalConnectionPage() {
     },
     [closeMiniBrowser, stopStatusPolling]
   );
+  const isConnectButtonBound = useCallback(() => {
+    const anchor = paypalButtonRef.current;
+    const mb = getMiniBrowser();
+    return !!anchor && !!mb && isMiniBrowserReady() && boundButtonsRef.current.get(anchor) === mb;
+  }, []);
   const initPartner = useCallback(() => {
-    var _a, _b;
-    const signup = (_b = (_a = window.PAYPAL) == null ? void 0 : _a.apps) == null ? void 0 : _b.Signup;
-    const init = (signup == null ? void 0 : signup.miniBrowser) && signup.miniBrowser.init || (signup == null ? void 0 : signup.MiniBrowser) && signup.MiniBrowser.init;
-    if (typeof init === "function") {
-      try {
-        init();
-      } catch (e) {
-        console.error("[paypal] partner.js init failed:", e);
-      }
+    const anchor = paypalButtonRef.current;
+    const mb = getMiniBrowser();
+    if (!anchor || !mb || !isMiniBrowserReady()) return false;
+    if (boundButtonsRef.current.get(anchor) === mb) return true;
+    if (typeof mb.init !== "function") return false;
+    try {
+      mb.init();
+      boundButtonsRef.current.set(anchor, mb);
+      return true;
+    } catch (e) {
+      console.error("[paypal] partner.js init failed:", e);
+      return false;
     }
   }, []);
   useEffect(() => {
-    const existingScript = document.getElementById("paypal-partner-js");
-    if (existingScript) return;
-    const preloadHref = PARTNER_JS_URL;
-    let preloadLink = null;
-    if (!document.head.querySelector(`link[rel="preload"][href="${preloadHref}"]`)) {
-      preloadLink = document.createElement("link");
-      preloadLink.rel = "preload";
-      preloadLink.href = preloadHref;
-      preloadLink.as = "script";
-      document.head.appendChild(preloadLink);
-    }
-    const ppScript = document.createElement("script");
-    ppScript.id = "paypal-partner-js";
-    ppScript.src = preloadHref;
-    ppScript.async = true;
-    document.head.appendChild(ppScript);
-    return () => {
-      if (preloadLink == null ? void 0 : preloadLink.parentNode) preloadLink.parentNode.removeChild(preloadLink);
-      if (ppScript.parentNode) ppScript.parentNode.removeChild(ppScript);
-    };
+    void loadMiniBrowser();
   }, []);
   const activatePayPal = useCallback(
     (url, runId) => {
@@ -536,26 +988,18 @@ function PayPalConnectionPage() {
         paypalButtonRef.current.href = url;
       }
       setFinalUrl(url);
-      let attempts = 0;
-      const MAX_ATTEMPTS = 200;
-      const tryInit = () => {
-        var _a, _b;
+      void (async () => {
+        const loaded = await loadMiniBrowser() || await loadMiniBrowser();
         if (runId !== currentRunId.current) return;
-        if ((_b = (_a = window.PAYPAL) == null ? void 0 : _a.apps) == null ? void 0 : _b.Signup) {
-          initPartner();
-          setConnState("ready");
-          return;
-        }
-        attempts++;
-        if (attempts >= MAX_ATTEMPTS) {
+        if (!paypalButtonRef.current) return;
+        if (!loaded || !initPartner()) {
           showError(
             "PayPal partner script failed to load. Please refresh and try again."
           );
           return;
         }
-        setTimeout(tryInit, 50);
-      };
-      tryInit();
+        setConnState("ready");
+      })();
     },
     [initPartner, showError]
   );
@@ -563,7 +1007,8 @@ function PayPalConnectionPage() {
     async (targetEnv, runId) => {
       if (initLoaderRef.current) {
         const loaderText = initLoaderRef.current.querySelector("#loader-text");
-        if (loaderText) loaderText.textContent = "Generating onboarding session...";
+        if (loaderText)
+          loaderText.textContent = "Generating onboarding session...";
       }
       try {
         const res = await fetch(SERVICE_URL, {
@@ -657,20 +1102,11 @@ function PayPalConnectionPage() {
     const onMessage = (event) => {
       const data = event == null ? void 0 : event.data;
       if (!data || data.source !== "paypal-onboarding-return") return;
-      const params = data.params || {};
-      const authCode = params.authCode || params.auth_code;
-      const sharedId = params.sharedId || params.shared_id;
-      const activeEnv = envRef.current;
-      void (async () => {
-        const connected = await refreshStatusAndMaybeConnect(activeEnv);
-        if (!connected && authCode && sharedId) {
-          await completeOnboarding(authCode, sharedId);
-        }
-      })();
+      void refreshStatusAndMaybeConnect(envRef.current);
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [completeOnboarding, refreshStatusAndMaybeConnect]);
+  }, [refreshStatusAndMaybeConnect]);
   useEffect(() => stopStatusPolling, [stopStatusPolling]);
   useLayoutEffect(() => {
     const el = ppBtnMeasureRef.current;
@@ -697,6 +1133,13 @@ function PayPalConnectionPage() {
       e.preventDefault();
       return;
     }
+    if (!isConnectButtonBound()) {
+      e.preventDefault();
+      currentRunId.current = ++runIdRef.current;
+      setConnState("loading");
+      activatePayPal(finalUrl, currentRunId.current);
+      return;
+    }
     completedRef.current = false;
     startStatusPolling();
   };
@@ -718,7 +1161,13 @@ function PayPalConnectionPage() {
       });
       if (!res.ok) {
         const txt = await res.text().catch(() => "");
-        throw new Error(txt || `Save credentials failed (${res.status})`);
+        throw new Error(
+          describeFailure(
+            res.status,
+            txt,
+            `Save credentials failed (${res.status})`
+          )
+        );
       }
       const statusRes = await fetch(`${STATUS_ENDPOINT}?environment=${env}`, {
         method: "GET",
@@ -756,7 +1205,9 @@ function PayPalConnectionPage() {
       });
       if (!res.ok) {
         const t = await res.text().catch(() => "");
-        throw new Error(t || `Disconnect failed (${res.status})`);
+        throw new Error(
+          describeFailure(res.status, t, `Disconnect failed (${res.status})`)
+        );
       }
       clearCachedUrl(env);
       completedRef.current = false;
@@ -764,7 +1215,8 @@ function PayPalConnectionPage() {
       await fetchFreshLink(env, currentRunId.current);
     } catch (e) {
       console.error(e);
-      setConnState("error");
+      const stillConnected = await refreshStatusAndMaybeConnect(env);
+      if (!stillConnected) setConnState("error");
       setError((e == null ? void 0 : e.message) || "Failed to disconnect.");
     } finally {
       setOnboardingInProgress(false);
@@ -809,8 +1261,27 @@ function PayPalConnectionPage() {
         ) }),
         /* @__PURE__ */ jsx("div", { className: "text-sm font-medium pt-2", children: env === "sandbox" ? "Connect to PayPal (Sandbox)" : "Connect to PayPal" }),
         /* @__PURE__ */ jsx("div", { className: "max-w-xl", children: connState === "connected" ? /* @__PURE__ */ jsxs("div", { children: [
-          /* @__PURE__ */ jsxs("div", { className: "text-sm text-green-600 bg-green-50 p-3 rounded border border-green-200", children: [
-            "✅ Successfully connected to PayPal!",
+          /* @__PURE__ */ jsxs("div", { className: "flex items-center gap-2 text-sm text-green-600 bg-green-50 p-3 rounded border border-green-200", children: [
+            /* @__PURE__ */ jsxs(
+              "svg",
+              {
+                width: "16",
+                height: "16",
+                viewBox: "0 0 24 24",
+                fill: "none",
+                stroke: "currentColor",
+                strokeWidth: "2.5",
+                strokeLinecap: "round",
+                strokeLinejoin: "round",
+                "aria-hidden": "true",
+                style: { flexShrink: 0 },
+                children: [
+                  /* @__PURE__ */ jsx("circle", { cx: "12", cy: "12", r: "10" }),
+                  /* @__PURE__ */ jsx("path", { d: "m8 12 3 3 5-6" })
+                ]
+              }
+            ),
+            /* @__PURE__ */ jsx("span", { children: "Successfully connected to PayPal" }),
             /* @__PURE__ */ jsx(
               "a",
               {
@@ -822,6 +1293,13 @@ function PayPalConnectionPage() {
               }
             )
           ] }),
+          /* @__PURE__ */ jsx("div", { className: "mt-3", children: /* @__PURE__ */ jsx(
+            MerchantStatusNotices,
+            {
+              environment: env,
+              reloadKey: (statusInfo == null ? void 0 : statusInfo.seller_client_id_masked) || ""
+            }
+          ) }),
           /* @__PURE__ */ jsxs("div", { className: "mt-3 rounded-md border border-ui-border-base bg-ui-bg-subtle p-3 text-xs text-ui-fg-subtle", children: [
             /* @__PURE__ */ jsx("div", { className: "font-medium text-ui-fg-base", children: "Connected PayPal account" }),
             /* @__PURE__ */ jsxs("div", { className: "mt-1", children: [
@@ -830,6 +1308,14 @@ function PayPalConnectionPage() {
               /* @__PURE__ */ jsx("span", { className: "font-mono text-ui-fg-base", children: (statusInfo == null ? void 0 : statusInfo.seller_email) || "Unavailable" })
             ] })
           ] }),
+          error ? /* @__PURE__ */ jsx(
+            "div",
+            {
+              role: "alert",
+              className: "mt-3 text-left text-xs bg-red-50 text-red-600 p-3 border border-red-200 rounded",
+              children: error
+            }
+          ) : null,
           /* @__PURE__ */ jsx("div", { className: "mt-3 flex items-center gap-2", children: /* @__PURE__ */ jsx(
             "button",
             {
@@ -853,61 +1339,73 @@ function PayPalConnectionPage() {
               ]
             }
           ),
-          /* @__PURE__ */ jsxs("div", { className: `${connState === "ready" ? "block" : "hidden"}`, children: [
-            /* @__PURE__ */ jsx(
-              "a",
-              {
-                ref: (node) => {
-                  paypalButtonRef.current = node;
-                  ppBtnMeasureRef.current = node;
-                },
-                id: "paypal-button",
-                "data-paypal-button": "true",
-                href: finalUrl || "#",
-                "data-paypal-onboard-complete": "onboardingCallback",
-                onClick: handleConnectClick,
-                className: "transition-fg relative inline-flex w-fit items-center justify-center overflow-hidden rounded-md outline-none no-underline shadow-buttons-neutral text-ui-fg-base bg-ui-button-neutral after:transition-fg after:absolute after:inset-0 after:content-[''] after:button-neutral-gradient hover:bg-ui-button-neutral-hover hover:after:button-neutral-hover-gradient active:bg-ui-button-neutral-pressed active:after:button-neutral-pressed-gradient focus-visible:shadow-buttons-neutral-focus disabled:bg-ui-bg-disabled disabled:border-ui-border-base disabled:text-ui-fg-disabled disabled:shadow-buttons-neutral disabled:after:hidden txt-compact-small-plus px-3 py-1.5",
-                style: {
-                  cursor: onboardingInProgress ? "not-allowed" : "pointer",
-                  opacity: onboardingInProgress ? 0.6 : 1,
-                  pointerEvents: onboardingInProgress ? "none" : "auto"
-                },
-                children: "Connect to PayPal"
-              }
-            ),
-            /* @__PURE__ */ jsx(
-              "div",
-              {
-                className: "mt-2",
-                style: {
-                  width: ppBtnWidth ? `${ppBtnWidth}px` : "auto",
-                  marginTop: "20px",
-                  marginBottom: "10px"
-                },
-                children: /* @__PURE__ */ jsx("div", { className: "flex justify-center", children: /* @__PURE__ */ jsx("span", { className: "text-[11px] text-ui-fg-muted leading-none", children: "OR" }) })
-              }
-            ),
-            /* @__PURE__ */ jsx("div", { className: "mt-1", children: /* @__PURE__ */ jsx(
-              "button",
-              {
-                type: "button",
-                onClick: () => setShowManual(!showManual),
-                disabled: onboardingInProgress,
-                className: "text-sm text-ui-fg-interactive underline whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed",
-                children: "Click here to insert credentials manually"
-              }
-            ) })
-          ] }),
-          /* @__PURE__ */ jsx("div", { className: `${connState === "ready" ? "hidden" : "block"} mt-3`, children: /* @__PURE__ */ jsx(
-            "button",
+          /* @__PURE__ */ jsxs(
+            "div",
             {
-              type: "button",
-              onClick: () => setShowManual(!showManual),
-              disabled: onboardingInProgress,
-              className: "text-sm text-ui-fg-interactive underline whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed",
-              children: "Click here to insert credentials manually"
+              className: `${connState === "ready" ? "block" : "hidden"}`,
+              children: [
+                /* @__PURE__ */ jsx(
+                  "a",
+                  {
+                    ref: (node) => {
+                      paypalButtonRef.current = node;
+                      ppBtnMeasureRef.current = node;
+                    },
+                    id: "paypal-button",
+                    "data-paypal-button": "true",
+                    href: finalUrl || "#",
+                    "data-paypal-onboard-complete": "onboardingCallback",
+                    onClick: handleConnectClick,
+                    className: "transition-fg relative inline-flex w-fit items-center justify-center overflow-hidden rounded-md outline-none no-underline shadow-buttons-neutral text-ui-fg-base bg-ui-button-neutral after:transition-fg after:absolute after:inset-0 after:content-[''] after:button-neutral-gradient hover:bg-ui-button-neutral-hover hover:after:button-neutral-hover-gradient active:bg-ui-button-neutral-pressed active:after:button-neutral-pressed-gradient focus-visible:shadow-buttons-neutral-focus disabled:bg-ui-bg-disabled disabled:border-ui-border-base disabled:text-ui-fg-disabled disabled:shadow-buttons-neutral disabled:after:hidden txt-compact-small-plus px-3 py-1.5",
+                    style: {
+                      cursor: onboardingInProgress ? "not-allowed" : "pointer",
+                      opacity: onboardingInProgress ? 0.6 : 1,
+                      pointerEvents: onboardingInProgress ? "none" : "auto"
+                    },
+                    children: "Connect to PayPal"
+                  }
+                ),
+                /* @__PURE__ */ jsx(
+                  "div",
+                  {
+                    className: "mt-2",
+                    style: {
+                      width: ppBtnWidth ? `${ppBtnWidth}px` : "auto",
+                      marginTop: "20px",
+                      marginBottom: "10px"
+                    },
+                    children: /* @__PURE__ */ jsx("div", { className: "flex justify-center", children: /* @__PURE__ */ jsx("span", { className: "text-[11px] text-ui-fg-muted leading-none", children: "OR" }) })
+                  }
+                ),
+                /* @__PURE__ */ jsx("div", { className: "mt-1", children: /* @__PURE__ */ jsx(
+                  "button",
+                  {
+                    type: "button",
+                    onClick: () => setShowManual(!showManual),
+                    disabled: onboardingInProgress,
+                    className: "text-sm text-ui-fg-interactive underline whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed",
+                    children: "Click here to insert credentials manually"
+                  }
+                ) })
+              ]
             }
-          ) }),
+          ),
+          /* @__PURE__ */ jsx(
+            "div",
+            {
+              className: `${connState === "ready" ? "hidden" : "block"} mt-3`,
+              children: /* @__PURE__ */ jsx(
+                "button",
+                {
+                  type: "button",
+                  onClick: () => setShowManual(!showManual),
+                  disabled: onboardingInProgress,
+                  className: "text-sm text-ui-fg-interactive underline whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed",
+                  children: "Click here to insert credentials manually"
+                }
+              )
+            }
+          ),
           /* @__PURE__ */ jsx(
             "div",
             {
@@ -920,7 +1418,14 @@ function PayPalConnectionPage() {
         ] }) }),
         showManual && /* @__PURE__ */ jsx("div", { className: "md:col-span-2", children: /* @__PURE__ */ jsxs("div", { className: "ml-[260px] max-w-xl mt-4 grid grid-cols-1 gap-3 md:grid-cols-2", children: [
           /* @__PURE__ */ jsxs("div", { className: "flex flex-col gap-1", children: [
-            /* @__PURE__ */ jsx("label", { htmlFor: "pp-manual-client-id", className: "text-sm font-medium", children: "Client ID" }),
+            /* @__PURE__ */ jsx(
+              "label",
+              {
+                htmlFor: "pp-manual-client-id",
+                className: "text-sm font-medium",
+                children: "Client ID"
+              }
+            ),
             /* @__PURE__ */ jsx(
               "input",
               {
@@ -935,7 +1440,14 @@ function PayPalConnectionPage() {
             )
           ] }),
           /* @__PURE__ */ jsxs("div", { className: "flex flex-col gap-1", children: [
-            /* @__PURE__ */ jsx("label", { htmlFor: "pp-manual-secret", className: "text-sm font-medium", children: "Secret" }),
+            /* @__PURE__ */ jsx(
+              "label",
+              {
+                htmlFor: "pp-manual-secret",
+                className: "text-sm font-medium",
+                children: "Secret"
+              }
+            ),
             /* @__PURE__ */ jsx(
               "input",
               {
@@ -969,18 +1481,25 @@ function PayPalConnectionPage() {
                 "and sign in or create an account."
               ] }),
               /* @__PURE__ */ jsxs("li", { children: [
-                "Select ",
+                "Select",
+                " ",
                 /* @__PURE__ */ jsx("span", { className: "font-medium text-ui-fg-base", children: "Apps & Credentials" }),
-                ", then choose ",
+                ", then choose",
+                " ",
                 /* @__PURE__ */ jsx("span", { className: "font-medium text-ui-fg-base", children: "Create App" }),
-                " if you need a new project."
+                " ",
+                "if you need a new project."
               ] }),
               /* @__PURE__ */ jsxs("li", { children: [
-                "Copy your app's ",
+                "Copy your app's",
+                " ",
                 /* @__PURE__ */ jsx("span", { className: "font-medium text-ui-fg-base", children: "Client ID" }),
-                " and ",
+                " ",
+                "and",
+                " ",
                 /* @__PURE__ */ jsx("span", { className: "font-medium text-ui-fg-base", children: "Secret" }),
-                ", paste them above, then click ",
+                ", paste them above, then click",
+                " ",
                 /* @__PURE__ */ jsx("span", { className: "font-medium text-ui-fg-base", children: "Save credentials" }),
                 "."
               ] })
@@ -1029,6 +1548,12 @@ function PayPalConnectionPage() {
         }
       ` })
   ] });
+}
+function PayPalApplePayPage() {
+  return /* @__PURE__ */ jsx(Navigate, { to: "/settings/paypal/connection", replace: true });
+}
+function PayPalGooglePayPage() {
+  return /* @__PURE__ */ jsx(Navigate, { to: "/settings/paypal/connection", replace: true });
 }
 function PayPalPayLaterMessagingPage() {
   return /* @__PURE__ */ jsx(Navigate, { to: "/settings/paypal/connection", replace: true });
@@ -1079,9 +1604,7 @@ function PayPalSettingsTab() {
     (async () => {
       try {
         setLoading(true);
-        const json = await adminFetch(
-          "/admin/paypal/settings"
-        );
+        const json = await adminFetch("/admin/paypal/settings");
         const payload = (json == null ? void 0 : json.data) ?? json;
         const saved = payload == null ? void 0 : payload.paypal_settings;
         if (saved && typeof saved === "object") {
@@ -1100,13 +1623,12 @@ function PayPalSettingsTab() {
     try {
       setSaving(true);
       const cleaned = { ...form };
-      const json = await adminFetch(
-        "/admin/paypal/settings",
-        {
-          method: "POST",
-          body: { paypal_settings: cleaned }
+      const json = await adminFetch("/admin/paypal/settings", {
+        method: "POST",
+        body: {
+          paypal_settings: cleaned
         }
-      );
+      });
       const payload = (json == null ? void 0 : json.data) ?? json;
       const saved = payload == null ? void 0 : payload.paypal_settings;
       if (saved && typeof saved === "object") {
@@ -1126,10 +1648,7 @@ function PayPalSettingsTab() {
     }
   }
   return /* @__PURE__ */ jsx("div", { className: "p-6", children: /* @__PURE__ */ jsxs("div", { className: "flex flex-col gap-6", children: [
-    /* @__PURE__ */ jsxs("div", { className: "flex items-start justify-between gap-4", children: [
-      /* @__PURE__ */ jsx("div", { children: /* @__PURE__ */ jsx("h1", { className: "text-xl font-semibold text-ui-fg-base", children: "PayPal Gateway By Easy Payment" }) }),
-      /* @__PURE__ */ jsx("div", { className: "flex items-center gap-2" })
-    ] }),
+    /* @__PURE__ */ jsx("div", { className: "flex items-start justify-between gap-4", children: /* @__PURE__ */ jsx("div", { children: /* @__PURE__ */ jsx("h1", { className: "text-xl font-semibold text-ui-fg-base", children: "PayPal Gateway By Easy Payment" }) }) }),
     /* @__PURE__ */ jsx(PayPalTabs, {}),
     /* @__PURE__ */ jsx(Toast, { toast, onClose: dismissToast }),
     /* @__PURE__ */ jsx(
@@ -1187,7 +1706,10 @@ function PayPalSettingsTab() {
             {
               id: "pp-btn-color",
               value: form.buttonColor,
-              onChange: (e) => setForm((p) => ({ ...p, buttonColor: e.target.value })),
+              onChange: (e) => setForm((p) => ({
+                ...p,
+                buttonColor: e.target.value
+              })),
               className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive",
               children: COLOR_OPTIONS.map((o) => /* @__PURE__ */ jsx("option", { value: o.value, children: o.label }, o.value))
             }
@@ -1197,7 +1719,10 @@ function PayPalSettingsTab() {
             {
               id: "pp-btn-shape",
               value: form.buttonShape,
-              onChange: (e) => setForm((p) => ({ ...p, buttonShape: e.target.value })),
+              onChange: (e) => setForm((p) => ({
+                ...p,
+                buttonShape: e.target.value
+              })),
               className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive",
               children: SHAPE_OPTIONS.map((o) => /* @__PURE__ */ jsx("option", { value: o.value, children: o.label }, o.value))
             }
@@ -1207,7 +1732,10 @@ function PayPalSettingsTab() {
             {
               id: "pp-btn-width",
               value: form.buttonWidth,
-              onChange: (e) => setForm((p) => ({ ...p, buttonWidth: e.target.value })),
+              onChange: (e) => setForm((p) => ({
+                ...p,
+                buttonWidth: e.target.value
+              })),
               className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive",
               children: WIDTH_OPTIONS.map((o) => /* @__PURE__ */ jsx("option", { value: o.value, children: o.label }, o.value))
             }
@@ -1217,7 +1745,10 @@ function PayPalSettingsTab() {
             {
               id: "pp-btn-height",
               value: String(form.buttonHeight),
-              onChange: (e) => setForm((p) => ({ ...p, buttonHeight: Number(e.target.value) })),
+              onChange: (e) => setForm((p) => ({
+                ...p,
+                buttonHeight: Number(e.target.value)
+              })),
               className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive",
               children: HEIGHT_OPTIONS.map((h) => /* @__PURE__ */ jsxs("option", { value: h, children: [
                 h,
@@ -1230,7 +1761,10 @@ function PayPalSettingsTab() {
             {
               id: "pp-btn-label",
               value: form.buttonLabel,
-              onChange: (e) => setForm((p) => ({ ...p, buttonLabel: e.target.value })),
+              onChange: (e) => setForm((p) => ({
+                ...p,
+                buttonLabel: e.target.value
+              })),
               className: "w-full rounded-md border border-ui-border-base bg-ui-bg-base px-3 py-2 text-sm text-ui-fg-base outline-none focus:ring-2 focus:ring-ui-border-interactive",
               children: LABEL_OPTIONS.map((o) => /* @__PURE__ */ jsx("option", { value: o.value, children: o.label }, o.value))
             }
@@ -1256,16 +1790,16 @@ const routeModule = {
       path: "/settings/paypal/advanced-card-payments"
     },
     {
+      Component: PayPalConnectionPage,
+      path: "/settings/paypal/connection"
+    },
+    {
       Component: PayPalApplePayPage,
       path: "/settings/paypal/apple-pay"
     },
     {
       Component: PayPalGooglePayPage,
       path: "/settings/paypal/google-pay"
-    },
-    {
-      Component: PayPalConnectionPage,
-      path: "/settings/paypal/connection"
     },
     {
       Component: PayPalPayLaterMessagingPage,

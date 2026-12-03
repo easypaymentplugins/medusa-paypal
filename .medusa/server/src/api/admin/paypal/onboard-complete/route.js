@@ -14,10 +14,15 @@ async function GET(_req, res) {
         message: "Method Not Allowed. Use POST with JSON: { authCode, sharedId, env }. This endpoint is called by the PayPal onboarding callback.",
     });
 }
-// Typed as AuthenticatedMedusaRequest: every /admin/* route is gated by
-// Medusa's built-in admin authentication, so this credential-exchange endpoint
-// only runs for an authenticated admin. The typed request makes that contract
-// explicit (and gives access to the authenticated actor if ever needed).
+/**
+ * POST /admin/paypal/onboard-complete — exchange PayPal's `authCode` +
+ * `sharedId` for seller credentials (idempotent).
+ *
+ * Typed as AuthenticatedMedusaRequest: every /admin/* route is gated by
+ * Medusa's built-in admin authentication, so this credential-exchange endpoint
+ * only runs for an authenticated admin. The typed request makes that contract
+ * explicit (and gives access to the authenticated actor if ever needed).
+ */
 async function POST(req, res) {
     const paypal = req.scope.resolve("paypal_onboarding");
     const body = req.body;

@@ -1,4 +1,6 @@
+/** True when `PAYPAL_ENCRYPTION_KEY` is configured. */
 export declare function isSecretEncryptionEnabled(): boolean;
+/** True when `value` carries one of the `enc:v*:` ciphertext prefixes. */
 export declare function isEncrypted(value: unknown): boolean;
 /**
  * Encrypt a secret for storage. Returns the input unchanged when no key is

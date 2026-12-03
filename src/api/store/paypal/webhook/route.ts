@@ -10,15 +10,20 @@ import {
 import { PAYPAL_WEBHOOK_RECEIVED_EVENT } from "../../../../subscribers/paypal-webhook-process"
 import {
   composeVerifyRequestBody,
+  isTrustedPayPalCertUrl,
+  isWebhookVerificationSuccess,
   rawBodyToString,
   resolveWebhookEventJson,
+  resolveWebhookId,
 } from "../../../../modules/paypal/utils/webhook-verify"
 
+/** Deliveries whose transmission time is older than this are rejected as replays. */
 const REPLAY_WINDOW_MINUTES = (() => {
   const v = Number(process.env.PAYPAL_WEBHOOK_REPLAY_WINDOW_MINUTES)
   return Number.isFinite(v) && v > 0 ? v : 60
 })()
 
+/** Case-insensitive single-value header lookup. */
 function getHeader(
   headers: Record<string, string | string[] | undefined>,
   name: string
@@ -47,16 +52,29 @@ interface ValidationPass {
   transmissionTime: Date | null
 }
 
+/**
+ * Structural checks that run before any DB or PayPal call: required fields,
+ * a parseable `paypal-transmission-time`, and the replay window.
+ */
 function validateRequest(req: MedusaRequest): ValidationFail | ValidationPass {
   const payload = (req.body || {}) as Record<string, any>
   const eventId = String(payload?.id || payload?.event_id || "").trim()
-  const eventType = String(payload?.event_type || payload?.eventType || "").trim()
+  const eventType = String(
+    payload?.event_type || payload?.eventType || ""
+  ).trim()
 
   if (!eventId || !eventType) {
-    return { ok: false, status: 400, message: "Missing required fields: id and event_type" }
+    return {
+      ok: false,
+      status: 400,
+      message: "Missing required fields: id and event_type",
+    }
   }
 
-  const transmissionTimeHeader = getHeader(req.headers, "paypal-transmission-time")
+  const transmissionTimeHeader = getHeader(
+    req.headers,
+    "paypal-transmission-time"
+  )
   if (!transmissionTimeHeader) {
     return {
       ok: false,
@@ -92,25 +110,11 @@ function validateRequest(req: MedusaRequest): ValidationFail | ValidationPass {
   }
 }
 
-function resolveWebhookId(
-  environment: string,
-  settings: Record<string, unknown>
-): string | undefined {
-  const ids = (settings?.webhook_ids || {}) as Record<string, string | undefined>
-  if (environment === "live") {
-    return (
-      ids.live ||
-      (settings?.webhook_id_live as string) ||
-      process.env.PAYPAL_WEBHOOK_ID_LIVE
-    )
-  }
-  return (
-    ids.sandbox ||
-    (settings?.webhook_id_sandbox as string) ||
-    process.env.PAYPAL_WEBHOOK_ID_SANDBOX
-  )
-}
-
+/**
+ * Verify the delivery with PayPal's `verify-webhook-signature` API. Throws
+ * unless PayPal answers `SUCCESS`; also rejects a `paypal-cert-url` that
+ * does not point at paypal.com before making the call.
+ */
 async function verifyWebhookSignature(
   paypal: PayPalModuleService,
   environment: string,
@@ -147,12 +151,7 @@ async function verifyWebhookSignature(
   }
 
   const certUrl = verifyFields.cert_url
-  if (
-    certUrl &&
-    !certUrl.startsWith("https://www.paypal.com/") &&
-    !certUrl.startsWith("https://api-m.paypal.com/") &&
-    !certUrl.startsWith("https://api-m.sandbox.paypal.com/")
-  ) {
+  if (certUrl && !isTrustedPayPalCertUrl(certUrl)) {
     throw new Error("Invalid paypal-cert-url: must originate from paypal.com")
   }
 
@@ -161,7 +160,9 @@ async function verifyWebhookSignature(
     .map(([k]) => k)
 
   if (missing.length > 0) {
-    throw new Error(`Missing required PayPal webhook headers: ${missing.join(", ")}`)
+    throw new Error(
+      `Missing required PayPal webhook headers: ${missing.join(", ")}`
+    )
   }
 
   // Use the raw bytes PayPal signed for `webhook_event` whenever available
@@ -172,14 +173,17 @@ async function verifyWebhookSignature(
     resolveWebhookEventJson(rawBody, body)
   )
 
-  const resp = await paypalFetch(`${base}/v1/notifications/verify-webhook-signature`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-    },
-    body: requestBody,
-  })
+  const resp = await paypalFetch(
+    `${base}/v1/notifications/verify-webhook-signature`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: requestBody,
+    }
+  )
 
   const json = await resp.json().catch(() => ({}))
   const debugId = resp.headers.get("paypal-debug-id") || json?.debug_id
@@ -190,7 +194,7 @@ async function verifyWebhookSignature(
         (debugId ? ` debug_id=${debugId}` : "")
     )
   }
-  if (json?.verification_status !== "VERIFIED") {
+  if (!isWebhookVerificationSuccess(json?.verification_status)) {
     throw new Error(
       `PayPal webhook signature not verified. Status: ${json?.verification_status}` +
         (debugId ? ` debug_id=${debugId}` : "")
@@ -198,6 +202,13 @@ async function verifyWebhookSignature(
   }
 }
 
+/**
+ * POST /store/paypal/webhook (also mounted at /hooks/paypal/webhook).
+ *
+ * Validate → dedupe by transmission id → verify signature → persist as
+ * "processing" → dedupe by event id → hand off to the async subscriber and
+ * acknowledge immediately. All heavy work happens off the request path.
+ */
 export async function POST(req: MedusaRequest, res: MedusaResponse) {
   const paypal = req.scope.resolve<PayPalModuleService>("paypal_onboarding")
 
@@ -212,7 +223,10 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
 
   if (transmissionId) {
     try {
-      const existing = await paypal.listPayPalWebhookEvents({ transmission_id: transmissionId }, { take: 1 })
+      const existing = await paypal.listPayPalWebhookEvents(
+        { transmission_id: transmissionId },
+        { take: 1 }
+      )
       if ((existing || []).length > 0) {
         console.info("[PayPal] webhook: duplicate transmission_id", {
           transmissionId,
@@ -221,23 +235,37 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
         return res.json({ ok: true, duplicate: true })
       }
     } catch (e: any) {
-      console.warn("[PayPal] webhook: transmission_id dedup check failed:", e?.message)
+      console.warn(
+        "[PayPal] webhook: transmission_id dedup check failed:",
+        e?.message
+      )
     }
   }
 
   try {
     const creds = await paypal.getActiveCredentials()
-    const rawBody = rawBodyToString((req as unknown as { rawBody?: unknown }).rawBody)
-    await verifyWebhookSignature(paypal, creds.environment, payload, req.headers, rawBody)
+    const rawBody = rawBodyToString(
+      (req as unknown as { rawBody?: unknown }).rawBody
+    )
+    await verifyWebhookSignature(
+      paypal,
+      creds.environment,
+      payload,
+      req.headers,
+      rawBody
+    )
   } catch (e: any) {
-    console.error("[PayPal] webhook: signature verification failed:", e?.message)
+    console.error(
+      "[PayPal] webhook: signature verification failed:",
+      e?.message
+    )
     return res
       .status(401)
       .json({ message: "Webhook signature verification failed" })
   }
 
   const eventVersion = normalizeEventVersion(payload)
-  let recordId: string | null = null
+  let recordId: string | null
 
   try {
     const recordResult = await paypal.createWebhookEventRecord({
@@ -252,7 +280,10 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
     })
 
     if (!recordResult.created) {
-      console.info("[PayPal] webhook: duplicate event_id", { eventId, eventType })
+      console.info("[PayPal] webhook: duplicate event_id", {
+        eventId,
+        eventType,
+      })
       return res.json({ ok: true, duplicate: true })
     }
 
@@ -263,7 +294,9 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
   }
 
   if (!isAllowedEventType(eventType)) {
-    console.info("[PayPal] webhook: unsupported event type, ignoring", { eventType })
+    console.info("[PayPal] webhook: unsupported event type, ignoring", {
+      eventType,
+    })
     await paypal.recordAuditEvent("webhook_unsupported_event", {
       event_id: eventId,
       event_type: eventType,
@@ -288,7 +321,9 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
   // cron recovers events left in "processing" past a staleness threshold, so the
   // event is never lost. The record is already persisted as "processing" above.
   try {
-    const eventBus = req.scope.resolve<IEventBusModuleService>(Modules.EVENT_BUS)
+    const eventBus = req.scope.resolve<IEventBusModuleService>(
+      Modules.EVENT_BUS
+    )
     await eventBus.emit({
       name: PAYPAL_WEBHOOK_RECEIVED_EVENT,
       data: { id: recordId },
@@ -302,12 +337,15 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
     // The event was persisted as "processing"; the retry cron's stale-processing
     // recovery will pick it up even though the emit failed. Ack PayPal anyway so
     // it doesn't re-deliver (which would just dedupe).
-    console.error("[PayPal] webhook: failed to enqueue async processing (retry cron will recover)", {
-      event_id: eventId,
-      event_type: eventType,
-      record_id: recordId,
-      error: e?.message,
-    })
+    console.error(
+      "[PayPal] webhook: failed to enqueue async processing (retry cron will recover)",
+      {
+        event_id: eventId,
+        event_type: eventType,
+        record_id: recordId,
+        error: e?.message,
+      }
+    )
   }
 
   return res.json({ ok: true, accepted: true })

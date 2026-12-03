@@ -5,7 +5,14 @@ exports.default = paypalOrderInvoiceHandler;
 const paypal_auth_1 = require("../modules/paypal/utils/paypal-auth");
 const paypal_fetch_1 = require("../modules/paypal/utils/paypal-fetch");
 const provider_ids_1 = require("../modules/paypal/utils/provider-ids");
+/** PayPal order statuses that still accept a `purchase_units` PATCH. */
 const PATCHABLE_STATUSES = new Set(["CREATED", "APPROVED", "SAVED"]);
+/**
+ * On `order.placed`, stamp the Medusa order's display id (with the configured
+ * invoice prefix) onto the PayPal order as `invoice_id`, so the two are easy
+ * to reconcile from the PayPal dashboard. Best-effort: a captured order is
+ * immutable at PayPal, in which case the mapping is logged instead.
+ */
 async function paypalOrderInvoiceHandler({ event, container, }) {
     const orderId = event?.data?.id;
     if (!orderId)
@@ -48,7 +55,8 @@ async function paypalOrderInvoiceHandler({ event, container, }) {
         const settingsData = settings && typeof settings === "object" && "data" in settings
             ? (settings.data ?? {})
             : {};
-        const additionalSettings = (settingsData.additional_settings || {});
+        const additionalSettings = (settingsData.additional_settings ||
+            {});
         const invoicePrefix = typeof additionalSettings.invoicePrefix === "string"
             ? additionalSettings.invoicePrefix
             : "";

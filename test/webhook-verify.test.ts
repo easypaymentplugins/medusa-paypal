@@ -1,8 +1,11 @@
-import { describe, it, expect } from "vitest"
+import { afterEach, describe, it, expect } from "vitest"
 import {
   rawBodyToString,
   composeVerifyRequestBody,
   resolveWebhookEventJson,
+  resolveWebhookId,
+  isTrustedPayPalCertUrl,
+  isWebhookVerificationSuccess,
 } from "../src/modules/paypal/utils/webhook-verify"
 
 describe("rawBodyToString", () => {
@@ -92,5 +95,71 @@ describe("resolveWebhookEventJson", () => {
   it("serializes to {} when nothing is available", () => {
     expect(resolveWebhookEventJson(null, null)).toBe("{}")
     expect(resolveWebhookEventJson(undefined, undefined)).toBe("{}")
+  })
+})
+
+describe("resolveWebhookId", () => {
+  const saved = { ...process.env }
+  afterEach(() => {
+    process.env = { ...saved }
+  })
+
+  it("reads the id registered under api_details.webhook_ids", () => {
+    delete process.env.PAYPAL_WEBHOOK_ID_SANDBOX
+    const settings = {
+      api_details: { webhook_ids: { sandbox: "WH-SB", live: "WH-LIVE" } },
+    }
+    expect(resolveWebhookId("sandbox", settings)).toBe("WH-SB")
+    expect(resolveWebhookId("live", settings)).toBe("WH-LIVE")
+  })
+
+  it("still honors top-level ids and the env override", () => {
+    delete process.env.PAYPAL_WEBHOOK_ID_SANDBOX
+    expect(resolveWebhookId("sandbox", { webhook_ids: { sandbox: "A" } })).toBe(
+      "A"
+    )
+    process.env.PAYPAL_WEBHOOK_ID_SANDBOX = "ENV"
+    expect(resolveWebhookId("sandbox", {})).toBe("ENV")
+  })
+
+  it("returns undefined when nothing is configured", () => {
+    delete process.env.PAYPAL_WEBHOOK_ID_LIVE
+    expect(resolveWebhookId("live", {})).toBeUndefined()
+  })
+})
+
+describe("isTrustedPayPalCertUrl", () => {
+  it("accepts https certificate URLs on paypal.com hosts", () => {
+    for (const url of [
+      "https://api.paypal.com/v1/notifications/certs/CERT-1",
+      "https://api.sandbox.paypal.com/v1/notifications/certs/CERT-1",
+      "https://api-m.paypal.com/v1/notifications/certs/CERT-1",
+      "https://api-m.sandbox.paypal.com/v1/notifications/certs/CERT-1",
+      "https://www.paypal.com/cert",
+    ]) {
+      expect(isTrustedPayPalCertUrl(url)).toBe(true)
+    }
+  })
+
+  it("rejects other hosts, look-alikes and plain http", () => {
+    for (const url of [
+      "http://api.paypal.com/cert",
+      "https://evil.com/cert",
+      "https://paypal.com.evil.com/cert",
+      "https://evilpaypal.com/cert",
+      "https://api.paypal.com@evil.com/cert",
+      "not a url",
+    ]) {
+      expect(isTrustedPayPalCertUrl(url)).toBe(false)
+    }
+  })
+})
+
+describe("isWebhookVerificationSuccess", () => {
+  it("accepts PayPal's SUCCESS status only", () => {
+    expect(isWebhookVerificationSuccess("SUCCESS")).toBe(true)
+    expect(isWebhookVerificationSuccess("FAILURE")).toBe(false)
+    expect(isWebhookVerificationSuccess("VERIFIED")).toBe(false)
+    expect(isWebhookVerificationSuccess(undefined)).toBe(false)
   })
 })

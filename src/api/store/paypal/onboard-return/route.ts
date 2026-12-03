@@ -12,8 +12,9 @@ import type PayPalModuleService from "../../../../modules/paypal/service"
  *
  * This route is the authoritative, partner.js-independent completion path. It:
  *   1. exchanges PayPal's `authCode` + `sharedId` for seller credentials
- *      server-side (idempotent — safe even if partner.js's onboardingCallback or
- *      admin status polling also completes the exchange),
+ *      server-side — only when the request carries the `state` of an
+ *      onboarding link this shop's admin generated (idempotent — safe even if
+ *      partner.js's onboardingCallback also completes the exchange),
  *   2. relays whatever query params PayPal appended back to the opener (the
  *      Medusa Admin connection page) via postMessage so it can refresh
  *      immediately, and
@@ -31,27 +32,47 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
     params[k] = Array.isArray(v) ? String(v[0]) : String(v)
   }
 
-  // PayPal appends the seller's authorization code + shared id to the return_url
-  // (plus the env we pinned when generating the link). When present, complete the
-  // exchange right here so credentials are saved even if no other path runs.
+  // PayPal appends the seller's authorization code + shared id to the
+  // return_url. This route is public, so the exchange only runs for the
+  // `state` minted with an onboarding link this shop's admin requested
+  // (single use, short-lived), and the environment comes from that stored
+  // attempt — never from the query string. Anything else is ignored: the
+  // authenticated admin route remains available for partner.js's callback.
   const authCode = params.authCode || params.auth_code
   const sharedId = params.sharedId || params.shared_id
-  const env =
-    params.env === "sandbox" || params.env === "live" ? params.env : undefined
+  const state = params.state
+  delete params.state
 
   if (authCode && sharedId) {
     try {
       const paypal = req.scope.resolve<PayPalModuleService>("paypal_onboarding")
-      await paypal.exchangeAndSaveSellerCredentials({ authCode, sharedId, env })
+      const env = await paypal.consumeOnboardingState(state)
+      if (env) {
+        await paypal.exchangeAndSaveSellerCredentials({
+          authCode,
+          sharedId,
+          env,
+        })
+      } else {
+        console.warn(
+          "[PayPal] onboard-return: missing, unknown or expired onboarding state; credentials were not exchanged."
+        )
+      }
     } catch (e: unknown) {
-      // Don't break the popup close on failure — relay the params so the opener
-      // (partner.js / admin polling) can still attempt to complete.
+      // Don't break the popup close on failure.
       console.error(
         "[PayPal] onboard-return exchange failed:",
         e instanceof Error ? e.message : e
       )
     }
   }
+
+  // The opener only uses this message to refresh its status; the relayed
+  // params carry no authority there.
+  delete params.authCode
+  delete params.auth_code
+  delete params.sharedId
+  delete params.shared_id
 
   // Restrict the postMessage target to the configured admin origin instead of
   // the "*" wildcard (which would deliver the relayed onboarding params to any
@@ -81,7 +102,10 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
       .replace(/</g, "\\u003c")
       .replace(/>/g, "\\u003e")
       .replace(/&/g, "\\u0026")
-      .replace(/[\u2028\u2029]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"))
+      .replace(
+        /[\u2028\u2029]/g,
+        (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")
+      )
 
   const safePayload = escapeForScript(JSON.stringify(params))
   const safeTargetOrigin = escapeForScript(JSON.stringify(targetOrigin))

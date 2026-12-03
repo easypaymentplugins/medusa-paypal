@@ -4,8 +4,15 @@ import { getPayPalApiBase } from "../modules/paypal/utils/paypal-auth"
 import { paypalFetch } from "../modules/paypal/utils/paypal-fetch"
 import { isPayPalProviderId } from "../modules/paypal/utils/provider-ids"
 
+/** PayPal order statuses that still accept a `purchase_units` PATCH. */
 const PATCHABLE_STATUSES = new Set(["CREATED", "APPROVED", "SAVED"])
 
+/**
+ * On `order.placed`, stamp the Medusa order's display id (with the configured
+ * invoice prefix) onto the PayPal order as `invoice_id`, so the two are easy
+ * to reconcile from the PayPal dashboard. Best-effort: a captured order is
+ * immutable at PayPal, in which case the mapping is logged instead.
+ */
 export default async function paypalOrderInvoiceHandler({
   event,
   container,
@@ -53,9 +60,10 @@ export default async function paypalOrderInvoiceHandler({
       return
     }
 
-    const paypalData = (
-      (paypalSession.data || {}).paypal || {}
-    ) as Record<string, any>
+    const paypalData = ((paypalSession.data || {}).paypal || {}) as Record<
+      string,
+      any
+    >
     const paypalOrderId = String(paypalData.order_id || "")
 
     if (!paypalOrderId) {
@@ -71,9 +79,8 @@ export default async function paypalOrderInvoiceHandler({
       settings && typeof settings === "object" && "data" in settings
         ? ((settings as { data?: Record<string, any> }).data ?? {})
         : {}
-    const additionalSettings = (
-      settingsData.additional_settings || {}
-    ) as Record<string, any>
+    const additionalSettings = (settingsData.additional_settings ||
+      {}) as Record<string, any>
     const invoicePrefix =
       typeof additionalSettings.invoicePrefix === "string"
         ? additionalSettings.invoicePrefix

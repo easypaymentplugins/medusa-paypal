@@ -1,5 +1,10 @@
 import { model } from "@medusajs/framework/utils"
 
+/**
+ * The merchant's PayPal connection. A single row is used; per-environment
+ * (sandbox/live) credentials live under `metadata.credentials.<env>` while the
+ * `seller_*` columns mirror the currently active environment for querying.
+ */
 const PayPalConnection = model.define("paypal_connection", {
   id: model.id().primaryKey(),
 

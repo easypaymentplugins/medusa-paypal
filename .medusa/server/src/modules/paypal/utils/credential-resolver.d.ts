@@ -31,6 +31,18 @@ export declare class PayPalCredentialResolver {
     constructor(pgConnection: any);
     private getConnectionRow;
     /**
+     * Server-side facts about a payment session, read from the database rather
+     * than from the session's `data` blob: the session's own amount and
+     * currency, and the cart its payment collection belongs to. Medusa passes
+     * the session id to `authorizePayment` as `context.idempotency_key`.
+     * Returns null when the session can't be read.
+     */
+    getSessionBinding(sessionId: string): Promise<{
+        cartId: string | null;
+        amount: number | null;
+        currencyCode: string | null;
+    } | null>;
+    /**
      * Resolve the amount an admin actually requested for a capture.
      *
      * Medusa does NOT pass the requested capture amount to the provider — only
@@ -40,6 +52,16 @@ export declare class PayPalCredentialResolver {
      * doesn't resolve (caller falls back to the session amount).
      */
     getRequestedCaptureAmount(captureRowId: string): Promise<number | null>;
+    /**
+     * Sum of the capture amounts Medusa has already booked on the same payment
+     * as `captureRowId`, EXCLUDING that row (which Medusa creates before calling
+     * the provider). Lets `capturePayment` reconcile against Medusa's own ledger:
+     * whatever PayPal holds beyond this figure is a capture Medusa lost track of
+     * (its write failed and the admin is retrying with a fresh row) and must not
+     * be taken from the buyer a second time. Returns null when the row can't be
+     * resolved, in which case the caller falls back to PayPal's remaining amount.
+     */
+    getBookedCaptureTotal(captureRowId: string): Promise<number | null>;
     private getEnvCreds;
     getActiveCredentials(): Promise<ActiveCredentials>;
     getAccessToken(): Promise<AccessTokenResult>;

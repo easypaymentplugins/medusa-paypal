@@ -1,4 +1,10 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from "crypto"
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  randomBytes,
+  scryptSync,
+} from "crypto"
 
 /**
  * Opt-in encryption-at-rest for PayPal secrets (client secret, app access
@@ -20,6 +26,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync }
  *
  * Legacy plaintext values (no prefix) are returned as-is on decrypt.
  */
+
 const PREFIX_V2 = "enc:v2:"
 const PREFIX_V1 = "enc:v1:"
 
@@ -80,8 +87,17 @@ function deriveV2Key(raw: string, salt: Buffer): Buffer {
   return key
 }
 
-function gcmDecrypt(key: Buffer, ivB64: string, tagB64: string, ctB64: string): string {
-  const decipher = createDecipheriv("aes-256-gcm", bytes(key), bytes(Buffer.from(ivB64, "base64")))
+function gcmDecrypt(
+  key: Buffer,
+  ivB64: string,
+  tagB64: string,
+  ctB64: string
+): string {
+  const decipher = createDecipheriv(
+    "aes-256-gcm",
+    bytes(key),
+    bytes(Buffer.from(ivB64, "base64"))
+  )
   decipher.setAuthTag(bytes(Buffer.from(tagB64, "base64")))
   const plaintext = Buffer.concat([
     bytes(decipher.update(bytes(Buffer.from(ctB64, "base64")))),
@@ -90,10 +106,12 @@ function gcmDecrypt(key: Buffer, ivB64: string, tagB64: string, ctB64: string): 
   return plaintext.toString("utf8")
 }
 
+/** True when `PAYPAL_ENCRYPTION_KEY` is configured. */
 export function isSecretEncryptionEnabled(): boolean {
   return getRawKey() !== null
 }
 
+/** True when `value` carries one of the `enc:v*:` ciphertext prefixes. */
 export function isEncrypted(value: unknown): boolean {
   return (
     typeof value === "string" &&
@@ -112,7 +130,9 @@ let warnedNoKey = false
  * persisting a plaintext secret.
  */
 function assertOrWarnNoEncryptionKey(): void {
-  const strict = String(process.env.PAYPAL_ENCRYPTION_STRICT || "").toLowerCase()
+  const strict = String(
+    process.env.PAYPAL_ENCRYPTION_STRICT || ""
+  ).toLowerCase()
   if (strict === "true" || strict === "1") {
     throw new Error(
       "PAYPAL_ENCRYPTION_STRICT is enabled but PAYPAL_ENCRYPTION_KEY is not set. " +
@@ -135,7 +155,9 @@ function assertOrWarnNoEncryptionKey(): void {
  * configured or when the value is empty/already encrypted. Always writes the
  * current (v2) format.
  */
-export function encryptSecret<T extends string | null | undefined>(value: T): T | string {
+export function encryptSecret<T extends string | null | undefined>(
+  value: T
+): T | string {
   if (!value) {
     return value
   }
@@ -153,7 +175,10 @@ export function encryptSecret<T extends string | null | undefined>(value: T): T 
   const key = deriveV2Key(raw, salt)
   const iv = randomBytes(12)
   const cipher = createCipheriv("aes-256-gcm", bytes(key), bytes(iv))
-  const ciphertext = Buffer.concat([bytes(cipher.update(String(value), "utf8")), bytes(cipher.final())])
+  const ciphertext = Buffer.concat([
+    bytes(cipher.update(String(value), "utf8")),
+    bytes(cipher.final()),
+  ])
   const tag = cipher.getAuthTag()
   return `${PREFIX_V2}${salt.toString("base64")}:${iv.toString("base64")}:${tag.toString("base64")}:${ciphertext.toString("base64")}`
 }
@@ -163,7 +188,9 @@ export function encryptSecret<T extends string | null | undefined>(value: T): T 
  * unchanged. Throws if the value is encrypted but no key is configured, or if
  * authentication fails (wrong key / tampering).
  */
-export function decryptSecret<T extends string | null | undefined>(value: T): T | string {
+export function decryptSecret<T extends string | null | undefined>(
+  value: T
+): T | string {
   if (!value || !isEncrypted(value)) {
     return value
   }
@@ -191,7 +218,9 @@ export function decryptSecret<T extends string | null | undefined>(value: T): T 
     throw new Error("PayPal secret ciphertext is malformed.")
   }
   if (!legacyV1Key) {
-    throw new Error("PayPal secret is encrypted but PAYPAL_ENCRYPTION_KEY is not set.")
+    throw new Error(
+      "PayPal secret is encrypted but PAYPAL_ENCRYPTION_KEY is not set."
+    )
   }
   return gcmDecrypt(legacyV1Key, ivB64, tagB64, ctB64)
 }

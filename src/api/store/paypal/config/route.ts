@@ -4,8 +4,14 @@ import {
   getPayPalCurrencyCompatibility,
   getPayPalSupportedCurrencies,
   normalizeCurrencyCode,
+  resolvePayPalCurrencyConfig,
 } from "../../../../modules/paypal/utils/currencies"
 
+/**
+ * GET /store/paypal/config[?cart_id=…] — everything the storefront needs to
+ * render PayPal: client id, environment, currency compatibility, button
+ * styling, and (when card payments are enabled) a browser `client_token`.
+ */
 export async function GET(req: MedusaRequest, res: MedusaResponse) {
   const paypal = req.scope.resolve<PayPalModuleService>("paypal_onboarding")
   try {
@@ -13,9 +19,8 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
     const apiDetails = await paypal.getApiDetails().catch(() => null)
     const cartId = (req.query?.cart_id as string) || ""
     const query = req.scope.resolve("query")
-    let currency = normalizeCurrencyCode(
-      apiDetails?.apiDetails?.currency_code || process.env.PAYPAL_CURRENCY || "EUR"
-    )
+    const currencyConfig = resolvePayPalCurrencyConfig(apiDetails?.apiDetails)
+    let currency = currencyConfig.fallback
     if (cartId) {
       const { data: carts } = await query.graph({
         entity: "cart",
@@ -31,24 +36,23 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
     }
     const compatibility = getPayPalCurrencyCompatibility({
       currencyCode: currency,
-      paypalCurrencyOverride:
-        apiDetails?.apiDetails?.currency_code || process.env.PAYPAL_CURRENCY,
+      paypalCurrencyOverride: currencyConfig.override,
     })
 
     const settings = await paypal.getSettings().catch(() => ({}))
     const data =
       settings && typeof settings === "object" && "data" in settings
-        ? ((settings as any).data || {})
+        ? (settings as any).data || {}
         : {}
 
     const additionalSettings =
       data && typeof data === "object"
-        ? ((data as Record<string, any>).additional_settings || {})
+        ? (data as Record<string, any>).additional_settings || {}
         : {}
 
     const paypalSettings =
       data && typeof data === "object"
-        ? ((data as Record<string, any>).paypal_settings || {})
+        ? (data as Record<string, any>).paypal_settings || {}
         : {}
 
     const paymentAction =
@@ -60,10 +64,9 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
       return res.status(403).json({ message: "PayPal is currently disabled." })
     }
 
-
     const advancedCardSettings =
       data && typeof data === "object"
-        ? ((data as Record<string, any>).advanced_card_payments || {})
+        ? (data as Record<string, any>).advanced_card_payments || {}
         : {}
 
     const cardEnabled: boolean = advancedCardSettings.enabled !== false

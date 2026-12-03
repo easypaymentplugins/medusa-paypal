@@ -7,5 +7,14 @@ import type { AuthenticatedMedusaRequest, MedusaRequest, MedusaResponse } from "
  * of the browser flow; it only documents the contract for the POST below.
  */
 export declare function GET(_req: MedusaRequest, res: MedusaResponse): Promise<MedusaResponse>;
+/**
+ * POST /admin/paypal/onboard-complete — exchange PayPal's `authCode` +
+ * `sharedId` for seller credentials (idempotent).
+ *
+ * Typed as AuthenticatedMedusaRequest: every /admin/* route is gated by
+ * Medusa's built-in admin authentication, so this credential-exchange endpoint
+ * only runs for an authenticated admin. The typed request makes that contract
+ * explicit (and gives access to the authenticated actor if ever needed).
+ */
 export declare function POST(req: AuthenticatedMedusaRequest, res: MedusaResponse): Promise<MedusaResponse>;
 //# sourceMappingURL=route.d.ts.map
