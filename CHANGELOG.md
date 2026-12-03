@@ -2,6 +2,29 @@
 
 All notable changes to `@easypayment/medusa-payment-paypal` are documented here.
 
+## 1.3.17 — 2026-12-03
+
+Fixes reported in
+[issue #2](https://github.com/easypaymentplugins/medusa-paypal/issues/2).
+
+- **Medusa 2.23:** the server starts again. The plugin's request-logger
+  routes used the Express 4 wildcard `/:path*`, which Medusa 2.23 (Express 5)
+  can't register, so boot failed with `Missing text before "splat0"
+  wildcard`. They now use `/*`, which works on every supported Medusa
+  version.
+- **Webhooks:** status updates that don't change the attempt count (marking
+  an event processed, ignored or dead-lettered) are saved again. They sent
+  `attempt_count: undefined`, which the database layer rejects, and the error
+  was swallowed. A correctly handled event stayed `processing`, was processed
+  again by the retry job up to 6 times, and then raised a false dead-letter
+  alert every 10 minutes. Failed status writes are now logged.
+- **Webhooks:** a status-only update no longer clears the event's
+  `resource_id`.
+- **Webhooks:** a repeated `event_id` is recognised as a duplicate whatever
+  the database error says. On Medusa 2.23 the error wording changed, so the
+  webhook answered 500 and PayPal kept retrying an event the store already
+  had. It now answers `{ ok: true, duplicate: true }`.
+
 ## 1.3.16 — 2026-12-03
 
 Security release. Every installation should upgrade. Thanks to Marek Skiba

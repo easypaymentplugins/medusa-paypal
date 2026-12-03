@@ -1576,30 +1576,48 @@ class PayPalModuleService extends (0, utils_1.MedusaService)({
             return { created: true, event: created };
         }
         catch (error) {
-            const message = String(error?.message || "");
-            const code = String(error?.code || "");
-            if (message.includes("paypal_webhook_event_event_id_unique") ||
-                code === "23505" ||
-                (message.includes("unique") && message.includes("event_id"))) {
-                const existing = await this.listPayPalWebhookEvents({
-                    event_id: input.event_id,
-                });
-                return { created: false, event: existing?.[0] ?? null };
+            // Don't rely on the error's wording or code to spot a duplicate: Medusa
+            // maps the unique-constraint violation to its own message ("... with
+            // event_id: X, already exists."), and that wording varies by version.
+            // If a row with this event_id exists, the insert lost to it.
+            const existing = await this.listPayPalWebhookEvents({ event_id: input.event_id }, { take: 1 }).catch(() => []);
+            if (existing?.[0]) {
+                return { created: false, event: existing[0] };
             }
             throw error;
         }
     }
     /** Update processing state on a webhook event row. */
     async updateWebhookEventRecord(input) {
-        return await this.updatePayPalWebhookEvents({
-            id: input.id,
-            status: input.status,
-            attempt_count: input.attempt_count,
-            next_retry_at: input.next_retry_at ?? null,
-            processed_at: input.processed_at ?? null,
-            last_error: input.last_error ?? null,
-            resource_id: input.resource_id ?? null,
-        });
+        // Only send attempt_count / resource_id when the caller gives them. The ORM
+        // rejects an explicit `undefined` for attempt_count (so the whole update
+        // was lost), and a status-only update must not wipe the resource id
+        // recorded when the event arrived.
+        try {
+            return await this.updatePayPalWebhookEvents({
+                id: input.id,
+                status: input.status,
+                ...(input.attempt_count === undefined
+                    ? {}
+                    : { attempt_count: input.attempt_count }),
+                next_retry_at: input.next_retry_at ?? null,
+                processed_at: input.processed_at ?? null,
+                last_error: input.last_error ?? null,
+                ...(input.resource_id === undefined
+                    ? {}
+                    : { resource_id: input.resource_id }),
+            });
+        }
+        catch (error) {
+            // Callers treat this write as best-effort and swallow the error, so log
+            // it here: a lost status write leaves the event stuck in "processing".
+            console.error("[PayPal] webhook: failed to update event record", {
+                id: input.id,
+                status: input.status,
+                error: error?.message || String(error),
+            });
+            throw error;
+        }
     }
     /**
      * Emit an audit event as a single structured log line.

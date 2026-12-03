@@ -11,7 +11,7 @@ exports.default = (0, http_1.defineMiddlewares)({
         // de-dupes per request so overlapping matchers can't double-log. It is a
         // pass-through unless logging is enabled in settings.
         {
-            matcher: "/store/paypal/:path*",
+            matcher: "/store/paypal/*",
             middlewares: [(0, request_logger_1.createInboundLogger)()],
         },
         {
@@ -19,17 +19,18 @@ exports.default = (0, http_1.defineMiddlewares)({
             middlewares: [(0, request_logger_1.createInboundLogger)()],
         },
         {
-            matcher: "/admin/paypal/:path*",
+            matcher: "/admin/paypal/*",
             middlewares: [(0, request_logger_1.createInboundLogger)()],
         },
         {
-            matcher: "/hooks/paypal/:path*",
+            matcher: "/hooks/paypal/*",
             middlewares: [(0, request_logger_1.createInboundLogger)()],
         },
         {
             // Keep the exact bytes PayPal signed (`req.rawBody`) so webhook signature
-            // verification hashes the original payload, not a re-serialized copy. This
-            // entry must precede the "/store/paypal/:path*" catch-all below.
+            // verification hashes the original payload, not a re-serialized copy. The
+            // "/store/paypal/*" logger catch-all above sets no bodyParser options, so
+            // it doesn't override this one.
             // Rate-limited (opt-in, like the store routes): every unauthenticated
             // POST here costs a DB dedup read plus an outbound PayPal
             // verify-webhook-signature call, and a flood of garbage requests could
