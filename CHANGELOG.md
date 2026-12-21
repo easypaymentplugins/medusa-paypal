@@ -2,6 +2,28 @@
 
 All notable changes to `@easypayment/medusa-payment-paypal` are documented here.
 
+## 1.4.0 — 2026-12-21
+
+Version aligned with `@easypayment/medusa-paypal-ui` 1.4.0, which adds a
+one-component setup, languages and translations, and fixes two problems in the
+card form. No changes to the server code. The README is shorter, with the
+storefront setup reduced to four small edits.
+
+This version was checked end to end on a Medusa 2.15 store against the PayPal
+sandbox before release: card checkout with capture, partial refund, authorize
+followed by two partial captures, a cancelled order that voids the
+authorization, and the admin PayPal settings pages.
+
+## 1.3.18 — 2026-12-11
+
+Maintenance release. No code changes from 1.3.17.
+
+This version was checked end to end on a Medusa 2.15 store against the PayPal
+sandbox before release: card checkout with capture, partial refund, card
+checkout with authorize followed by two partial captures, and a cancelled order
+that voids the authorization. The admin PayPal settings pages were also
+checked.
+
 ## 1.3.17 — 2026-12-03
 
 Fixes reported in

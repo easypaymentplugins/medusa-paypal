@@ -705,6 +705,9 @@ function AdvancedCardPaymentsTab() {
 function PayPalApplePayPage() {
   return /* @__PURE__ */ jsx(Navigate, { to: "/settings/paypal/connection", replace: true });
 }
+function PayPalGooglePayPage() {
+  return /* @__PURE__ */ jsx(Navigate, { to: "/settings/paypal/connection", replace: true });
+}
 const config = defineRouteConfig({
   label: "PayPal Connection"
 });
@@ -1552,12 +1555,6 @@ function PayPalConnectionPage() {
       ` })
   ] });
 }
-function PayPalGooglePayPage() {
-  return /* @__PURE__ */ jsx(Navigate, { to: "/settings/paypal/connection", replace: true });
-}
-function PayPalPayLaterMessagingPage() {
-  return /* @__PURE__ */ jsx(Navigate, { to: "/settings/paypal/connection", replace: true });
-}
 const COLOR_OPTIONS = [
   { value: "gold", label: "Gold (Recommended)" },
   { value: "blue", label: "Blue" },
@@ -1774,6 +1771,9 @@ function PayPalSettingsTab() {
     )
   ] }) });
 }
+function PayPalPayLaterMessagingPage() {
+  return /* @__PURE__ */ jsx(Navigate, { to: "/settings/paypal/connection", replace: true });
+}
 const widgetModule = { widgets: [] };
 const routeModule = {
   routes: [
@@ -1794,20 +1794,20 @@ const routeModule = {
       path: "/settings/paypal/apple-pay"
     },
     {
-      Component: PayPalConnectionPage,
-      path: "/settings/paypal/connection"
-    },
-    {
       Component: PayPalGooglePayPage,
       path: "/settings/paypal/google-pay"
     },
     {
-      Component: PayPalPayLaterMessagingPage,
-      path: "/settings/paypal/pay-later-messaging"
+      Component: PayPalConnectionPage,
+      path: "/settings/paypal/connection"
     },
     {
       Component: PayPalSettingsTab,
       path: "/settings/paypal/paypal-settings"
+    },
+    {
+      Component: PayPalPayLaterMessagingPage,
+      path: "/settings/paypal/pay-later-messaging"
     }
   ]
 };

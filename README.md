@@ -10,6 +10,8 @@
 
 This is the **backend plugin**. It adds PayPal to your Medusa server and Medusa Admin. The checkout components for your storefront are in the companion package, [@easypayment/medusa-paypal-ui](https://www.npmjs.com/package/@easypayment/medusa-paypal-ui).
 
+![PayPal settings in Medusa Admin](https://cdn.jsdelivr.net/npm/@easypayment/medusa-payment-paypal@1.4.0/docs/admin-settings.png)
+
 ## ✨ What you get
 
 - 🔵 **PayPal Buttons**: one-click PayPal checkout for your customers
@@ -18,6 +20,7 @@ This is the **backend plugin**. It adds PayPal to your Medusa server and Medusa 
 - 🌍 **Test and Live modes**: try everything safely in Sandbox before going live
 - 💰 **Capture or authorize**: charge at checkout, or authorize first and capture from the order later
 - 🔐 **3D Secure**: extra card security, configurable in one click
+- ↩️ **Full and partial refunds**: straight from the order in Medusa Admin
 - 🔄 **Reliable by design**: payments are verified with PayPal at every step. Webhooks, retries and safety nets are handled for you
 
 ## ✅ Requirements
@@ -116,9 +119,13 @@ Go to **Medusa Admin → Settings → Regions → your region** and enable:
 
 ### 5. Add PayPal to your storefront
 
-The checkout UI is a separate package. Install it in your **storefront** project and follow its step-by-step guide:
+The checkout UI is a separate package. Install it in your **storefront** project, then make four small edits in one file:
 
-📦 **[@easypayment/medusa-paypal-ui](https://www.npmjs.com/package/@easypayment/medusa-paypal-ui)**: ready-made PayPal components for Next.js storefronts.
+```bash
+npm install @easypayment/medusa-paypal-ui
+```
+
+📦 **[@easypayment/medusa-paypal-ui](https://www.npmjs.com/package/@easypayment/medusa-paypal-ui)**: the four edits, languages and all options.
 
 ## 🎨 Customize
 
@@ -141,7 +148,10 @@ Then switch the environment to **Live** in **Settings → PayPal → PayPal Conn
 
 Everything works without these. They are for developers who need to tune the plugin.
 
-### Environment variables
+<details>
+<summary><b>Environment variables</b></summary>
+
+<br>
 
 - `STOREFRONT_URL` (or `STORE_URL`): Storefront address used for PayPal return and cancel pages. Can also be set in Admin. Default: Request origin, if listed in `STORE_CORS`.
 - `PAYPAL_ENCRYPTION_STRICT`: `true` refuses to save credentials unencrypted. Default: `false`.
@@ -163,6 +173,8 @@ Everything works without these. They are for developers who need to tune the plu
 - `PAYPAL_PARTNER_SERVICE_URL`: Overrides the partner onboarding service used by the connect flow. Default: Built-in.
 - `PAYPAL_SELLER_NONCE`: Only change this if you also run your own `PAYPAL_PARTNER_SERVICE_URL`. It must match the nonce that service puts in its onboarding links. Default: Partner service nonce.
 - `PAYPAL_PARTNER_MERCHANT_ID_SANDBOX` / `PAYPAL_PARTNER_MERCHANT_ID_LIVE`: Overrides the partner merchant IDs used for onboarding. Default: Built-in.
+
+</details>
 
 ### Declined cards
 
